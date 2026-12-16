@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like v0.1.0 to build every target and publish a GitHub release and a
-# multi-arch container image. Run it manually to build everything without publishing.
+# Push a tag like v0.1.0 (or publish a release with a new tag on GitHub's release page) to
+# build every target, attach the builds to the release, and push a multi-arch container image.
+# Run it manually to build everything without publishing.
 on:
   push:
     tags: ["v*"]
@@ -69,14 +70,20 @@ jobs:
           merge-multiple: true
       - name: Combined checksums
         run: cd dist && cat *.sha256 > SHA256SUMS && rm *.sha256 && cat SHA256SUMS
-      - name: Create release
+      # A release made on GitHub's release page (which creates the tag) gets the builds
+      # attached; a pushed tag gets a new release.
+      - name: Create release or attach to it
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "clusfer $GITHUB_REF_NAME" \
-            --generate-notes \
-            --verify-tag
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "clusfer $GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
+          fi
 
   image:
     name: Container image
