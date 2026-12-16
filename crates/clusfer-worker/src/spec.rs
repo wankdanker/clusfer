@@ -3,7 +3,7 @@
 //! `qwen=Qwen/Qwen4-35B-A3B-FP8,slots=48` serves the Hugging Face repo as
 //! `qwen`; `tiny,engine=external,url=http://127.0.0.1:8080,slots=4` serves a
 //! server someone else runs. A value with commas goes in double quotes:
-//! `args="--max-num-seqs 64 --enforce-eager"`.
+//! `args="--max-num-seqs 64 --enforce-eager"`. A GPU list may use bare commas: `gpus=0,1`.
 
 use std::collections::BTreeMap;
 
@@ -45,8 +45,16 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
         None => (head.trim().to_string(), None),
     };
     clusfer_proto::validate_model(&name).map_err(|e| format!("--model '{spec}': {e}"))?;
-    let mut options = BTreeMap::new();
+    let mut options: BTreeMap<String, String> = BTreeMap::new();
+    let mut last = String::new();
     for part in parts {
+        // `gpus=0,1`: a bare number after gpus= continues its list.
+        if last == "gpus" && !part.is_empty() && part.trim().chars().all(|c| c.is_ascii_digit()) {
+            let list = options.get_mut("gpus").expect("gpus set");
+            list.push(',');
+            list.push_str(part.trim());
+            continue;
+        }
         let (k, v) =
             part.split_once('=').ok_or_else(|| format!("--model '{spec}': expected key=value, got '{part}'"))?;
         let k = k.trim();
@@ -56,6 +64,7 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
         if options.insert(k.to_string(), v.trim().to_string()).is_some() {
             return Err(format!("--model '{spec}': '{k}' given twice"));
         }
+        last = k.to_string();
     }
     Ok(ModelSpec { name, source, options })
 }
@@ -104,6 +113,14 @@ mod tests {
         let s = parse(r#"q=r,args="--a 1,--b 2",mem=0.5"#).unwrap();
         assert_eq!(s.get("args"), Some("--a 1,--b 2"));
         assert_eq!(s.get("mem"), Some("0.5"));
+    }
+
+    #[test]
+    fn gpu_lists_take_commas() {
+        let s = parse("q=a/b,gpus=0,1,3,tp=1").unwrap();
+        assert_eq!(s.get("gpus"), Some("0,1,3"));
+        assert_eq!(s.get("tp"), Some("1"));
+        assert!(parse("q=a/b,slots=2,3").is_err());
     }
 
     #[test]

@@ -95,7 +95,7 @@ jobs:
           for pair in x86_64:amd64 aarch64:arm64; do
             triple="${pair%%:*}-unknown-linux-musl"; arch="${pair##*:}"
             mkdir -p "context/$arch"
-            tar -xzf artifacts/clusfer-*-"$triple".tar.gz -C "context/$arch" --strip-components=1
+            tar -xzf artifacts/clusfer-"$triple".tar.gz -C "context/$arch" --strip-components=1
           done
           cp deploy/docker/Dockerfile.release context/Dockerfile
           ls -R context

@@ -15,16 +15,30 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
 
 > **Status: early.** The job path works and is tested end to end against a real `nats-server`:
 > queueing, replies, retries on another worker, redelivery after a worker dies, deadlines, 429
-> backpressure and token metering. Workers currently serve engines you start yourself
-> (`engine=external`). Starting and installing llama.cpp and vLLM, hardware detection, and Lictor
-> registration come next; see [Roadmap](#roadmap).
+> backpressure and token metering. Workers detect their hardware, install and supervise llama.cpp
+> (CPU, Apple Metal, Vulkan on NVIDIA and AMD) and vLLM (NVIDIA), and run several instances and
+> models per machine. llama.cpp on CPU is tested end to end in CI; the vLLM path has not run on a
+> GPU yet. Lictor registration comes next; see [Roadmap](#roadmap).
 
 ## Install
 
 Each [release](https://github.com/wankdanker/clusfer/releases) has one self-contained binary per
-platform: Linux x86_64 and arm64 (static, any distribution), macOS (Intel and Apple Silicon) and
-Windows x86_64, plus `.deb` and `.rpm` packages for Linux and a gateway image at
-`ghcr.io/wankdanker/clusfer`.
+platform, plus `.deb` and `.rpm` packages for Linux and a gateway image at
+`ghcr.io/wankdanker/clusfer`. The newest release's downloads:
+
+| Platform | Download |
+|---|---|
+| Linux x86_64 (static, any distribution) | [clusfer-x86_64-unknown-linux-musl.tar.gz](https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-x86_64-unknown-linux-musl.tar.gz) |
+| Linux arm64 (static, any distribution) | [clusfer-aarch64-unknown-linux-musl.tar.gz](https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-aarch64-unknown-linux-musl.tar.gz) |
+| macOS Apple Silicon | [clusfer-aarch64-apple-darwin.tar.gz](https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-aarch64-apple-darwin.tar.gz) |
+| macOS Intel | [clusfer-x86_64-apple-darwin.tar.gz](https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-x86_64-apple-darwin.tar.gz) |
+| Windows x86_64 | [clusfer-x86_64-pc-windows-msvc.zip](https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-x86_64-pc-windows-msvc.zip) |
+| Debian, Ubuntu / Red Hat, Fedora | `.deb` and `.rpm` on the [release page](https://github.com/wankdanker/clusfer/releases/latest) |
+
+```bash
+curl -fsSL https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-x86_64-unknown-linux-musl.tar.gz | tar -xz
+sudo install clusfer-x86_64-unknown-linux-musl/clusfer /usr/local/bin/
+```
 
 The packages install `/usr/bin/clusfer`, a `clusfer` user (added to the `video` and `render`
 groups for GPU access), and two systemd units, neither started. Each reads its environment file:
@@ -37,29 +51,23 @@ sudo systemctl enable --now clusfer-worker       # or clusfer-gateway, with /etc
 
 ## Try it
 
-You need a `nats-server` with JetStream (`nats-server -js`) and any OpenAI-compatible server for
-the worker to forward to: llama.cpp's `llama-server`, Ollama, vLLM, SGLang.
+On a machine with no GPU at all. You need `nats-server` with JetStream; the worker installs
+llama.cpp and downloads the model by itself.
 
-On machine A, run NATS:
+On machine A, run NATS and the gateway:
 
 ```bash
 nats-server -js
 ```
 
-On machine A, run the gateway:
-
 ```bash
 CLUSFER_NATS_URL=nats://127.0.0.1:4222 CLUSFER_API_KEY=dev-key clusfer gateway --listen 0.0.0.0:8080
 ```
 
-On machine B (and C, D...), start an engine and a worker in front of it:
+On machine B (and C, D...), run a worker:
 
 ```bash
-llama-server -hf Qwen/Qwen3-0.6B-GGUF --parallel 4 --port 8001
-```
-
-```bash
-CLUSFER_NATS_URL=nats://<machine-A>:4222 clusfer worker --model 'tiny,engine=external,url=http://127.0.0.1:8001,slots=4'
+CLUSFER_NATS_URL=nats://<machine-A>:4222 clusfer worker --model tiny=Qwen/Qwen3-0.6B-GGUF:Q8_0
 ```
 
 From anywhere:
@@ -68,8 +76,9 @@ From anywhere:
 curl http://<machine-A>:8080/v1/chat/completions -H 'Authorization: Bearer dev-key' -d '{"model":"tiny","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-Start a second worker for `tiny` and requests spread over both. Kill one in the middle of a
-request and the request runs on the other.
+Start a second worker for `tiny` and requests spread over both. Stop one in the middle of a
+request and the request runs on the other. On an NVIDIA machine, `--model qwen=Qwen/Qwen3-8B`
+installs vLLM instead and runs one instance per GPU.
 
 ## Configuration
 
@@ -87,6 +96,12 @@ over the file.
 | `CLUSFER_STREAM_REPLICAS` | both | Replicas of the `JOBS` stream when created (3 in a NATS cluster) |
 | `CLUSFER_MODEL` | worker | Models to serve, `;`-separated (or repeat `--model`) |
 | `CLUSFER_WORKER_NAME` | worker | Name in replies (default: host name) |
+| `CLUSFER_DATA_DIR` | worker | Engines and caches (default `/var/lib/clusfer` as root, else `~/.local/share/clusfer`) |
+| `CLUSFER_HF_HOME` | worker | Hugging Face cache for weights, shared by llama.cpp and vLLM (default `<data-dir>/hf`) |
+| `HF_TOKEN` | worker | Passed to engines, for gated models |
+| `CLUSFER_ACCEL` | worker | `auto` (default), `cuda`, `rocm`, `metal` or `cpu` (ignore GPUs) |
+| `CLUSFER_LLAMA_SERVER`, `CLUSFER_VLLM` | worker | Engine programs to run instead of finding or installing them |
+| `CLUSFER_INSTALL_ONLY` | worker | Install the engines, then exit (bakes images and volumes) |
 | `CLUSFER_LISTEN` | gateway | Listen address (default `0.0.0.0:8080`) |
 | `CLUSFER_API_KEY` | gateway | Accept one key |
 | `CLUSFER_KEYS_FILE` | gateway | File of `key_id = sha256` lines; `clusfer keys add <id>` makes a key and its line |
@@ -95,14 +110,39 @@ over the file.
 
 ### Model specs
 
-`--model name[=source][,key=value...]`. Values containing commas go in double quotes.
+`--model name[=source][,key=value...]`. `name` is the public model name; `source` is a Hugging Face
+repo (`org/repo`, or `org/repo:quant` for GGUF), a local `.gguf` file, or a URL. Values containing
+commas go in double quotes, except GPU lists: `gpus=0,1`.
 
-| Key | Meaning |
-|---|---|
-| `engine` | `external` today; `llamacpp` and `vllm` next |
-| `url` | `external`: the engine's root URL |
-| `slots` | Requests in flight at once on this instance |
-| `health` | Health URL (default `<url>/health`), or `none` |
+| Key | Meaning | Default |
+|---|---|---|
+| `engine` | `llamacpp`, `vllm` or `external` | GGUF sources: `llamacpp`; others: `vllm` on NVIDIA |
+| `slots` | Requests in flight at once per instance | llama.cpp 4, vLLM 64 |
+| `gpus` | GPUs this model may use | all |
+| `tp` | GPUs per instance (vLLM tensor parallel) | vLLM 1; llama.cpp all of `gpus` |
+| `replicas` | Instances of this model | GPUs ÷ `tp` (1 on CPU) |
+| `mem` | vLLM: share of each GPU's memory per instance | 0.90 split between the instances on a GPU |
+| `max-len` | Context length per request | llama.cpp 4096; vLLM the model's |
+| `args` | More engine arguments, e.g. `args="--enforce-eager"` | |
+| `url` | `external`: the engine's root URL | |
+| `health` | `external`: health URL, or `none` | `<url>/health` |
+
+Engines and how the worker gets them:
+
+| Engine | Runs on | Found or installed |
+|---|---|---|
+| llama.cpp | CPU; Apple Metal; NVIDIA and AMD through Vulkan | `llama-server` on PATH, else the pinned release build (checksum-verified) |
+| vLLM | NVIDIA (AMD with your own ROCm build) | `vllm` on PATH, else a virtual environment made with a pinned uv (Linux) |
+| external | Anything OpenAI-compatible you run (Ollama, SGLang, TGI) | Nothing to install |
+
+Examples: on 4 GPUs, `--model q=Qwen/Qwen3-8B` runs 4 instances and `--model q=Qwen/Qwen3-32B,tp=2`
+runs 2. On one large GPU, `--model chat=Qwen/Qwen3-30B-A3B,mem=0.6 --model embed=Qwen/Qwen3-Embedding-4B,mem=0.3`
+shares it between two models. Memory shares that add past 0.95 on a GPU are a startup error.
+
+The worker restarts an engine that exits (backoff up to a minute) and pulls only while its health
+check passes. On shutdown it stops pulling, finishes the requests in hand, then stops its engines.
+Engine output goes to the log under `clusfer::engine`; quieten it with
+`CLUSFER_LOG_LEVEL=info,clusfer::engine=warn`.
 
 A public model name stands for one quality level. Serve the same name from different engines or
 quantizations only when they have been checked to answer alike.
@@ -134,7 +174,7 @@ acknowledges the job. Subjects, headers and stream settings are all in `crates/c
 | Crate | |
 |---|---|
 | `clusfer-proto` | Subjects, headers, job and reply encoding, stream and consumer settings |
-| `clusfer-worker` | Model specs, the pull loop, executors (HTTP to a local engine), engine health |
+| `clusfer-worker` | Model specs, hardware detection, engine install, placement and supervision, the pull loop |
 | `clusfer-gateway` | The HTTP API, keys, queue checks, metering |
 | `clusfer` | The binary and its CLYOPS command line |
 
@@ -143,6 +183,7 @@ acknowledges the job. Subjects, headers and stream settings are all in `crates/c
 ```bash
 cargo test --workspace     # integration tests need nats-server on PATH; they skip without it
 CLUSFER_REQUIRE_NATS=1 cargo test --workspace     # fail instead of skipping
+CLUSFER_E2E_LLAMACPP=1 cargo test -p clusfer --test llamacpp     # real llama.cpp; downloads ~125 MB
 ./scripts/install-nats-server.sh v2.15.3 /tmp/nats     # prints the directory to add to PATH
 ./scripts/package.sh x86_64-unknown-linux-musl dist    # a release build, as the release workflow does
 ```
@@ -154,8 +195,9 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
 
 ## Roadmap
 
-1. Engines: llama.cpp (CPU, Metal, AMD) and vLLM (CUDA, ROCm), installed and started by the
-   worker; hardware detection; several instances and models per machine.
+1. ~~Engines~~ (done): llama.cpp and vLLM installed and supervised by the worker, hardware
+   detection, several instances and models per machine. Still to do: check that weights fit
+   before starting, a first vLLM run on an NVIDIA GPU, ROCm vLLM.
 2. Lictor registration: each instance registered with its hardware, slots and health; `/v1/models`
    and `clusfer status` from the registry.
 3. Deploy kit: plain Kubernetes manifests (Kustomize, for Flux) for NATS and the gateway, a worker

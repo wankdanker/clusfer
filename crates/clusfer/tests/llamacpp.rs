@@ -1,0 +1,151 @@
+//! End to end with a real engine: the `clusfer` binary as gateway and workers, each worker
+//! installing llama.cpp and serving a 135M-parameter GGUF model on the CPU.
+//!
+//! Downloads about 25 MB (llama.cpp) and 100 MB (the model), so it runs only when
+//! `CLUSFER_E2E_LLAMACPP=1`; CI runs it in its own job. Needs `nats-server` on PATH.
+
+use lictor_store_nats::testing::NatsServer;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const MODEL: &str = "tiny=unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M,slots=2,max-len=1024";
+const KEY: &str = "e2e-key";
+
+struct Proc(Child);
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        terminate(&mut self.0);
+    }
+}
+
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    // SAFETY: plain syscall on our own child.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn clusfer(args: &[&str], nats: &str, log: &Path) -> Proc {
+    let log = std::fs::File::create(log).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_clusfer"))
+        .args(args)
+        .env("CLUSFER_NATS_URL", nats)
+        .env("CLUSFER_API_KEY", KEY)
+        .env_remove("CLUSFER_MODEL")
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    Proc(child)
+}
+
+async fn chat(client: reqwest::Client, gw: String, prompt: String) -> reqwest::Response {
+    client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "tiny", "messages": [{"role": "user", "content": prompt}], "max_tokens": 8}))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
+    if std::env::var("CLUSFER_E2E_LLAMACPP").is_err() {
+        eprintln!("skipping: set CLUSFER_E2E_LLAMACPP=1 to run (downloads llama.cpp and a small model)");
+        return;
+    }
+    clusfer_worker::install_crypto();
+    let server = NatsServer::start().expect("nats-server on PATH");
+    let dir = tempfile::tempdir().unwrap();
+    // Both workers share one data directory, as two workers on one machine would: the
+    // second finds the install and the weights the first made, or makes them at the same time.
+    let data = dir.path().join("data");
+    let data = data.to_str().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let listen = format!("127.0.0.1:{port}");
+    let gw = format!("http://{listen}");
+    let _gateway = clusfer(&["gateway", "--listen", &listen], &server.url(), &dir.path().join("gw.log"));
+    let mut a = clusfer(
+        &["worker", "--name", "a", "--accel", "cpu", "--data-dir", data, "--model", MODEL],
+        &server.url(),
+        &dir.path().join("a.log"),
+    );
+    let _b = clusfer(
+        &["worker", "--name", "b", "--accel", "cpu", "--data-dir", data, "--model", MODEL],
+        &server.url(),
+        &dir.path().join("b.log"),
+    );
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
+    let logs = || {
+        ["gw", "a", "b"]
+            .iter()
+            .map(|n| {
+                format!(
+                    "--- {n}.log\n{}",
+                    std::fs::read_to_string(dir.path().join(format!("{n}.log"))).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // First answer: both workers install and load within a few minutes.
+    let started = Instant::now();
+    let first = loop {
+        if let Ok(r) = client
+            .post(format!("{gw}/v1/chat/completions"))
+            .bearer_auth(KEY)
+            .json(&json!({"model": "tiny", "messages": [{"role": "user", "content": "Say hi"}], "max_tokens": 8}))
+            .send()
+            .await
+            && r.status() == 200
+        {
+            break r;
+        }
+        assert!(started.elapsed() < Duration::from_secs(300), "no answer within 5 minutes\n{}", logs());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    let worker = first.headers()["x-clusfer-worker"].to_str().unwrap().to_string();
+    let body: Value = first.json().await.unwrap();
+    assert_eq!(body["model"], "tiny");
+    assert!(body["usage"]["completion_tokens"].as_u64().unwrap() > 0, "{body}");
+    assert!(body["choices"][0]["message"]["content"].as_str().is_some_and(|c| !c.is_empty()), "{body}");
+    assert!(worker == "a/tiny/0" || worker == "b/tiny/0", "{worker}");
+
+    // Both workers serve once both are loaded.
+    let mut seen = std::collections::BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while seen.len() < 2 {
+        assert!(Instant::now() < deadline, "only {seen:?} answered\n{}", logs());
+        let batch: Vec<_> = (0..6).map(|i| chat(client.clone(), gw.clone(), format!("Count to {i}"))).collect();
+        for r in futures::future::join_all(batch).await {
+            if r.status() == 200 {
+                seen.insert(r.headers()["x-clusfer-worker"].to_str().unwrap().to_string());
+            }
+        }
+    }
+
+    // Stop worker a (drains, then stops its engine); b keeps answering everything.
+    terminate(&mut a.0);
+    let a_log = std::fs::read_to_string(dir.path().join("a.log")).unwrap();
+    assert!(a_log.contains("engine stopped"), "worker a did not stop its engine\n{a_log}");
+    for i in 0..4 {
+        let r = chat(client.clone(), gw.clone(), format!("Again {i}")).await;
+        assert_eq!(r.status(), 200, "{}", logs());
+        assert_eq!(r.headers()["x-clusfer-worker"], "b/tiny/0");
+    }
+}

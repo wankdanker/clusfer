@@ -1,0 +1,451 @@
+//! Engines: which one serves a model, where its instances go, and starting them.
+//!
+//! A model spec becomes one or more *instances*, each an engine process on its own
+//! localhost port (or, for `engine=external`, a server someone else runs). Every instance
+//! gets its own pull loop.
+
+pub mod llamacpp;
+pub mod vllm;
+
+use crate::hw::{Accel, Hardware};
+use crate::spec::ModelSpec;
+use crate::{HttpEngine, Instance, health, process};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Vllm,
+    LlamaCpp,
+    External,
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Kind::Vllm => "vllm",
+            Kind::LlamaCpp => "llamacpp",
+            Kind::External => "external",
+        })
+    }
+}
+
+/// Whether `source` names a GGUF model (llama.cpp's format).
+pub fn is_gguf(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        || lower.contains("gguf")
+        || (source.contains('/') && source.contains(':') && !lower.starts_with("http"))
+}
+
+/// The engine for a spec: `engine=` when given, else from the source and the hardware.
+pub fn choose(spec: &ModelSpec, hw: &Hardware) -> Result<Kind, String> {
+    let name = &spec.name;
+    match spec.get("engine").unwrap_or("auto") {
+        "external" => return Ok(Kind::External),
+        "vllm" => return Ok(Kind::Vllm),
+        "llamacpp" | "llama.cpp" | "llama" => return Ok(Kind::LlamaCpp),
+        "auto" => {}
+        other => return Err(format!("model '{name}': unknown engine '{other}' (vllm, llamacpp, external)")),
+    }
+    let Some(source) = spec.source.as_deref() else {
+        return if spec.get("url").is_some() {
+            Ok(Kind::External)
+        } else {
+            Err(format!("model '{name}': say what to load (--model {name}=org/repo) or give engine=external,url=..."))
+        };
+    };
+    if is_gguf(source) {
+        return Ok(Kind::LlamaCpp);
+    }
+    match hw.accel {
+        Accel::Cuda => Ok(Kind::Vllm),
+        accel => Err(format!(
+            "model '{name}': '{source}' is not a GGUF model, and this machine ({accel}) runs llama.cpp, which needs one \
+             (e.g. Qwen/Qwen3-0.6B-GGUF:Q8_0). Set engine=vllm to use vLLM anyway{}",
+            if accel == Accel::Rocm { " (with a ROCm build of vLLM on PATH or in CLUSFER_VLLM)" } else { "" }
+        )),
+    }
+}
+
+/// One planned instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    /// Index into the specs.
+    pub spec: usize,
+    pub model: String,
+    pub kind: Kind,
+    /// Instance number within its model, from 0.
+    pub n: usize,
+    /// GPUs it may use (empty on CPU).
+    pub gpus: Vec<usize>,
+    /// Share of each GPU's memory (vLLM only).
+    pub mem: Option<f64>,
+    pub slots: usize,
+}
+
+impl Plan {
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.model, self.n)
+    }
+}
+
+/// Largest total of `mem` shares allowed on one GPU.
+pub const MEM_LIMIT: f64 = 0.95;
+/// Default total of `mem` shares on one GPU, split between the vLLM instances on it.
+pub const MEM_DEFAULT: f64 = 0.90;
+
+/// Place every spec's instances on the hardware.
+pub fn plan(specs: &[ModelSpec], hw: &Hardware) -> Result<Vec<Plan>, String> {
+    let mut plans = Vec::new();
+    for (i, s) in specs.iter().enumerate() {
+        let kind = choose(s, hw)?;
+        let name = &s.name;
+        let replicas = s.count("replicas")?;
+        let slots = s.count("slots")?;
+        let mem = match s.get("mem") {
+            None => None,
+            Some(v) => match v.parse::<f64>() {
+                Ok(m) if m > 0.0 && m <= 1.0 => Some(m),
+                _ => return Err(format!("model '{name}': mem must be a share between 0 and 1, not '{v}'")),
+            },
+        };
+        if kind == Kind::External {
+            let slots =
+                slots.ok_or_else(|| format!("model '{name}': engine=external needs slots= (jobs in flight)"))?;
+            s.get("url").ok_or_else(|| format!("model '{name}': engine=external needs url="))?;
+            plans.push(Plan { spec: i, model: name.clone(), kind, n: 0, gpus: vec![], mem: None, slots });
+            continue;
+        }
+        if s.source.is_none() {
+            return Err(format!("model '{name}': engine={kind} needs a source (--model {name}=org/repo)"));
+        }
+        if kind == Kind::Vllm && !matches!(hw.accel, Accel::Cuda | Accel::Rocm) {
+            return Err(format!("model '{name}': vLLM needs an NVIDIA or AMD GPU and this machine has {}", hw.accel));
+        }
+        if kind == Kind::LlamaCpp && mem.is_some() {
+            tracing::warn!(model = %name, "mem= applies to vLLM only; llama.cpp ignores it");
+        }
+        let slots = slots.unwrap_or(match kind {
+            Kind::Vllm => vllm::DEFAULT_SLOTS,
+            _ => llamacpp::DEFAULT_SLOTS,
+        });
+        let pool: Vec<usize> = if !hw.accel.is_gpu() {
+            Vec::new()
+        } else if let Some(list) = s.get("gpus") {
+            let mut pool = Vec::new();
+            for g in list.split([',', ':', '+']).map(str::trim).filter(|g| !g.is_empty()) {
+                let g: usize = g.parse().map_err(|_| format!("model '{name}': bad GPU '{g}' in gpus="))?;
+                if !hw.gpus.iter().any(|x| x.index == g) {
+                    return Err(format!("model '{name}': no GPU {g} on this machine (have {:?})", hw.gpu_indices()));
+                }
+                pool.push(g);
+            }
+            pool
+        } else {
+            hw.gpu_indices()
+        };
+        if pool.is_empty() {
+            let replicas = replicas.unwrap_or(1);
+            for n in 0..replicas {
+                plans.push(Plan { spec: i, model: name.clone(), kind, n, gpus: vec![], mem: None, slots });
+            }
+            continue;
+        }
+        // vLLM: one GPU per instance unless tp= says otherwise. llama.cpp: one instance
+        // across all the GPUs it may use (it splits layers between them).
+        let tp = s.count("tp")?.unwrap_or(match kind {
+            Kind::Vllm => 1,
+            _ => pool.len(),
+        });
+        if tp > pool.len() {
+            return Err(format!("model '{name}': tp={tp} needs {tp} GPUs and it may use {}", pool.len()));
+        }
+        let replicas = replicas.unwrap_or((pool.len() / tp).max(1));
+        for n in 0..replicas {
+            let gpus = (0..tp).map(|j| pool[(n * tp + j) % pool.len()]).collect();
+            let mem = if kind == Kind::Vllm { mem } else { None };
+            plans.push(Plan { spec: i, model: name.clone(), kind, n, gpus, mem, slots });
+        }
+    }
+    share_memory(&mut plans)?;
+    Ok(plans)
+}
+
+/// Give vLLM instances without `mem=` an equal part of what is left on their GPUs, and
+/// refuse shares that add up past [`MEM_LIMIT`].
+fn share_memory(plans: &mut [Plan]) -> Result<(), String> {
+    let mut on_gpu: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, p) in plans.iter().enumerate().filter(|(_, p)| p.kind == Kind::Vllm) {
+        for g in &p.gpus {
+            on_gpu.entry(*g).or_default().push(i);
+        }
+    }
+    for (g, users) in &on_gpu {
+        let mut models: Vec<&str> = users.iter().map(|&i| plans[i].model.as_str()).collect();
+        models.sort();
+        if models.windows(2).any(|w| w[0] == w[1]) {
+            tracing::warn!(
+                gpu = g,
+                "two instances of one model share a GPU: each holds its own weights; one instance with more slots usually batches the same work better"
+            );
+        }
+    }
+    for i in 0..plans.len() {
+        if plans[i].kind != Kind::Vllm || plans[i].mem.is_some() {
+            continue;
+        }
+        let share = plans[i]
+            .gpus
+            .iter()
+            .map(|g| {
+                let users = &on_gpu[g];
+                let fixed: f64 = users.iter().filter_map(|&u| plans[u].mem).sum();
+                let open = users.iter().filter(|&&u| plans[u].mem.is_none()).count().max(1);
+                ((MEM_DEFAULT - fixed) / open as f64).max(0.0)
+            })
+            .fold(f64::INFINITY, f64::min);
+        if share < 0.05 {
+            return Err(format!(
+                "model '{}': no GPU memory left on GPUs {:?}; lower the other models' mem=",
+                plans[i].model, plans[i].gpus
+            ));
+        }
+        plans[i].mem = Some((share * 100.0).floor() / 100.0);
+    }
+    for (g, users) in &on_gpu {
+        let total: f64 = users.iter().filter_map(|&u| plans[u].mem).sum();
+        if total > MEM_LIMIT + 1e-9 {
+            let parts: Vec<String> =
+                users.iter().map(|&u| format!("{}={}", plans[u].label(), plans[u].mem.unwrap_or(0.0))).collect();
+            return Err(format!("GPU {g}: memory shares add up to {total:.2} (> {MEM_LIMIT}): {}", parts.join(", ")));
+        }
+    }
+    Ok(())
+}
+
+/// Where engines and weights live.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub data_dir: PathBuf,
+    pub hf_home: PathBuf,
+    /// `llama-server` to use instead of finding or installing one.
+    pub llama_server: Option<PathBuf>,
+    /// `vllm` to use instead of finding or installing one.
+    pub vllm: Option<PathBuf>,
+    pub worker_name: String,
+}
+
+impl Settings {
+    pub fn engines_dir(&self) -> PathBuf {
+        self.data_dir.join("engines")
+    }
+}
+
+/// The engine programs a plan needs, found or installed.
+#[derive(Debug, Clone, Default)]
+pub struct Programs {
+    pub llama_server: Option<PathBuf>,
+    pub vllm: Option<PathBuf>,
+}
+
+/// Find or install every engine the plans use.
+pub async fn install(plans: &[Plan], hw: &Hardware, settings: &Settings) -> Result<Programs, String> {
+    let mut programs = Programs::default();
+    if plans.iter().any(|p| p.kind == Kind::LlamaCpp) {
+        programs.llama_server = Some(llamacpp::ensure(hw, settings).await?);
+    }
+    if plans.iter().any(|p| p.kind == Kind::Vllm) {
+        programs.vllm = Some(vllm::ensure(hw, settings).await?);
+    }
+    Ok(programs)
+}
+
+/// Engines started by [`start`].
+pub struct Started {
+    pub instances: Vec<Instance>,
+    /// Supervisor tasks; they end once the engine-stop token is cancelled and the engines exit.
+    pub supervisors: Vec<tokio::task::JoinHandle<()>>,
+}
+
+const HEALTH_EVERY: Duration = Duration::from_secs(2);
+
+/// Start an engine process per planned instance and build the instances the pull loops serve.
+/// `stop_engines` stops the processes; `stop_health` ends the health pollers.
+pub fn start(
+    specs: &[ModelSpec],
+    plans: &[Plan],
+    hw: &Hardware,
+    programs: &Programs,
+    settings: &Settings,
+    stop_engines: &CancellationToken,
+    stop_health: &CancellationToken,
+) -> Result<Started, String> {
+    let mut started = Started { instances: Vec::new(), supervisors: Vec::new() };
+    for p in plans {
+        let s = &specs[p.spec];
+        let worker = format!("{}/{}", settings.worker_name, p.label());
+        let (base, healthy) = match p.kind {
+            Kind::External => {
+                let url = s.get("url").unwrap_or_default().trim_end_matches('/').to_string();
+                let healthy = match s.get("health") {
+                    Some("none") => health::always(),
+                    Some(h) => health::poll(h.to_string(), HEALTH_EVERY, stop_health.clone()),
+                    None => health::poll(format!("{url}/health"), HEALTH_EVERY, stop_health.clone()),
+                };
+                (url, healthy)
+            }
+            kind => {
+                let port = process::free_port().map_err(|e| format!("no free port for {}: {e}", p.label()))?;
+                let spec = match kind {
+                    Kind::LlamaCpp => llamacpp::command(
+                        s,
+                        p,
+                        hw,
+                        programs.llama_server.as_ref().ok_or("llama.cpp is not installed")?,
+                        port,
+                        settings,
+                    )?,
+                    _ => {
+                        vllm::command(s, p, hw, programs.vllm.as_ref().ok_or("vLLM is not installed")?, port, settings)?
+                    }
+                };
+                started.supervisors.push(tokio::spawn(process::supervise(spec, stop_engines.clone())));
+                let base = format!("http://127.0.0.1:{port}");
+                let healthy = health::poll(format!("{base}/health"), HEALTH_EVERY, stop_health.clone());
+                (base, healthy)
+            }
+        };
+        tracing::info!(instance = %p.label(), engine = %p.kind, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %base, "instance planned");
+        started.instances.push(Instance {
+            model: p.model.clone(),
+            worker,
+            slots: p.slots,
+            executor: Arc::new(HttpEngine::new(base)),
+            healthy,
+        });
+    }
+    Ok(started)
+}
+
+/// Extra engine arguments from `args=`, split on whitespace.
+pub fn extra_args(spec: &ModelSpec) -> Vec<String> {
+    spec.get("args").map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// Environment variables that limit an engine to its GPUs.
+pub fn visible_devices(accel: Accel, gpus: &[usize]) -> Vec<(String, String)> {
+    if gpus.is_empty() {
+        return Vec::new();
+    }
+    let list = gpus.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+    let names: &[&str] = match accel {
+        Accel::Cuda => &["CUDA_VISIBLE_DEVICES"],
+        Accel::Rocm => &["HIP_VISIBLE_DEVICES"],
+        _ => &[],
+    };
+    names.iter().map(|n| (n.to_string(), list.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::Gpu;
+    use crate::spec::parse;
+
+    fn gpus(n: usize, accel: Accel) -> Hardware {
+        Hardware {
+            accel,
+            gpus: (0..n).map(|i| Gpu { index: i, name: "G".into(), mem_mib: 98304 }).collect(),
+            cpus: 16,
+            mem_mib: 65536,
+        }
+    }
+    fn cpu() -> Hardware {
+        Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 8, mem_mib: 16384 }
+    }
+    fn specs(list: &[&str]) -> Vec<ModelSpec> {
+        list.iter().map(|s| parse(s).unwrap()).collect()
+    }
+
+    #[test]
+    fn engine_choice() {
+        let s = |x: &str| parse(x).unwrap();
+        assert_eq!(choose(&s("t=Qwen/Qwen3-0.6B-GGUF:Q8_0"), &cpu()).unwrap(), Kind::LlamaCpp);
+        assert_eq!(choose(&s("t=/models/x.gguf"), &gpus(1, Accel::Cuda)).unwrap(), Kind::LlamaCpp);
+        assert_eq!(choose(&s("t=Qwen/Qwen3-0.6B"), &gpus(1, Accel::Cuda)).unwrap(), Kind::Vllm);
+        assert!(choose(&s("t=Qwen/Qwen3-0.6B"), &cpu()).unwrap_err().contains("GGUF"));
+        assert_eq!(choose(&s("t=Qwen/Qwen3-0.6B,engine=vllm"), &cpu()).unwrap(), Kind::Vllm);
+        assert_eq!(choose(&s("t,url=http://x:1"), &cpu()).unwrap(), Kind::External);
+        assert!(choose(&s("t"), &cpu()).is_err());
+        assert!(choose(&s("t=a/b,engine=sglang"), &cpu()).is_err());
+    }
+
+    #[test]
+    fn cpu_llamacpp_defaults() {
+        let p = plan(&specs(&["tiny=Qwen/Qwen3-0.6B-GGUF:Q8_0"]), &cpu()).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(
+            (p[0].kind, p[0].gpus.len(), p[0].slots, p[0].mem),
+            (Kind::LlamaCpp, 0, llamacpp::DEFAULT_SLOTS, None)
+        );
+        let p = plan(&specs(&["tiny=a/b-GGUF:Q4,replicas=2,slots=3"]), &cpu()).unwrap();
+        assert_eq!(p.iter().map(|p| (p.n, p.slots)).collect::<Vec<_>>(), vec![(0, 3), (1, 3)]);
+    }
+
+    #[test]
+    fn vllm_one_instance_per_gpu() {
+        let p = plan(&specs(&["q=Qwen/Qwen3-8B"]), &gpus(4, Accel::Cuda)).unwrap();
+        assert_eq!(p.iter().map(|p| p.gpus.clone()).collect::<Vec<_>>(), vec![vec![0], vec![1], vec![2], vec![3]]);
+        assert!(p.iter().all(|p| p.mem == Some(0.9)));
+        let p = plan(&specs(&["q=Qwen/Qwen3-32B,tp=2"]), &gpus(4, Accel::Cuda)).unwrap();
+        assert_eq!(p.iter().map(|p| p.gpus.clone()).collect::<Vec<_>>(), vec![vec![0, 1], vec![2, 3]]);
+        assert!(plan(&specs(&["q=a/b,tp=8"]), &gpus(4, Accel::Cuda)).is_err());
+    }
+
+    #[test]
+    fn two_models_share_one_gpu() {
+        let hw = gpus(1, Accel::Cuda);
+        let p = plan(&specs(&["chat=a/b,mem=0.55", "embed=c/d,mem=0.30"]), &hw).unwrap();
+        assert_eq!(p.iter().map(|p| p.mem).collect::<Vec<_>>(), vec![Some(0.55), Some(0.30)]);
+        // Unset shares split what is left of the default.
+        let p = plan(&specs(&["chat=a/b,mem=0.5", "embed=c/d"]), &hw).unwrap();
+        assert_eq!(p[1].mem, Some(0.4));
+        let p = plan(&specs(&["chat=a/b", "embed=c/d"]), &hw).unwrap();
+        assert_eq!(p.iter().map(|p| p.mem).collect::<Vec<_>>(), vec![Some(0.45), Some(0.45)]);
+        let err = plan(&specs(&["chat=a/b,mem=0.7", "embed=c/d,mem=0.3"]), &hw).unwrap_err();
+        assert!(err.contains("add up to 1.00"), "{err}");
+    }
+
+    #[test]
+    fn gpu_lists_and_errors() {
+        let hw = gpus(4, Accel::Cuda);
+        let p = plan(&specs(&[r#"q=a/b,gpus="2,3""#]), &hw).unwrap();
+        assert_eq!(p.iter().map(|p| p.gpus.clone()).collect::<Vec<_>>(), vec![vec![2], vec![3]]);
+        let p = plan(&specs(&["q=a/b,gpus=1:2,tp=2"]), &hw).unwrap();
+        assert_eq!(p[0].gpus, vec![1, 2]);
+        assert!(plan(&specs(&["q=a/b,gpus=7"]), &hw).unwrap_err().contains("no GPU 7"));
+        assert!(plan(&specs(&["q=a/b,mem=1.5"]), &hw).is_err());
+        assert!(plan(&specs(&["q=a/b,engine=vllm"]), &cpu()).unwrap_err().contains("needs an NVIDIA or AMD GPU"));
+        assert!(plan(&specs(&["q,engine=llamacpp"]), &cpu()).unwrap_err().contains("needs a source"));
+    }
+
+    #[test]
+    fn llamacpp_on_gpus_uses_them_all() {
+        let p = plan(&specs(&["t=a/b-GGUF:Q4_K_M"]), &gpus(2, Accel::Rocm)).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].gpus, vec![0, 1]);
+        assert_eq!(p[0].mem, None);
+    }
+
+    #[test]
+    fn external_needs_url_and_slots() {
+        assert!(plan(&specs(&["t,engine=external,url=http://x"]), &cpu()).is_err());
+        let p = plan(&specs(&["t,engine=external,url=http://x,slots=2"]), &cpu()).unwrap();
+        assert_eq!((p[0].kind, p[0].slots), (Kind::External, 2));
+    }
+}

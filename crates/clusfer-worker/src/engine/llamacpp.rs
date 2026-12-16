@@ -1,0 +1,270 @@
+//! llama.cpp's `llama-server`: CPU, Apple Metal, and GPUs through Vulkan.
+
+use super::Plan;
+use crate::engine::{Settings, extra_args, visible_devices};
+use crate::hw::{Accel, Hardware};
+use crate::install::{self, Asset};
+use crate::process;
+use crate::spec::ModelSpec;
+use std::path::{Path, PathBuf};
+
+/// The llama.cpp release the worker installs when no `llama-server` is found.
+pub const BUILD: &str = "b13385";
+/// Jobs in flight per instance when `slots=` is not given (llama-server `--parallel`).
+pub const DEFAULT_SLOTS: usize = 4;
+/// Context per slot when `max-len=` is not given.
+pub const DEFAULT_MAX_LEN: usize = 4096;
+
+const BASE: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b13385";
+
+/// Release builds by platform, with their SHA-256. GPU machines on Linux and Windows get
+/// the Vulkan build, which runs on NVIDIA and AMD alike and falls back to the CPU.
+const ASSETS: &[(&str, &str, bool, Asset)] = &[
+    (
+        "linux",
+        "x86_64",
+        false,
+        asset("llama-b13385-bin-ubuntu-x64.tar.gz", "a2c21b2991bfeb288d178a7d8ec14ccdf015a8efed5705d1284b659fa1b4f687"),
+    ),
+    (
+        "linux",
+        "x86_64",
+        true,
+        asset(
+            "llama-b13385-bin-ubuntu-vulkan-x64.tar.gz",
+            "24f846398d81569ac178b6860d439576c2d562e2965d2ede7ec5df98f5fa12a3",
+        ),
+    ),
+    (
+        "linux",
+        "aarch64",
+        false,
+        asset(
+            "llama-b13385-bin-ubuntu-arm64.tar.gz",
+            "6f23a6aa79f82314ac46ea9d2e9bd723a3ed15a5a789d01380caa694c8fc1902",
+        ),
+    ),
+    (
+        "linux",
+        "aarch64",
+        true,
+        asset(
+            "llama-b13385-bin-ubuntu-vulkan-arm64.tar.gz",
+            "26e78ee8e3f5016412ed0e3f02bce398c59f835728a467ad62c0c3b4d35fcaad",
+        ),
+    ),
+    (
+        "macos",
+        "aarch64",
+        false,
+        asset(
+            "llama-b13385-bin-macos-arm64.tar.gz",
+            "7452697d8b16dade819838c5c66aa9b71da2b31a6db9208ccbb06eaed6454d25",
+        ),
+    ),
+    (
+        "macos",
+        "aarch64",
+        true,
+        asset(
+            "llama-b13385-bin-macos-arm64.tar.gz",
+            "7452697d8b16dade819838c5c66aa9b71da2b31a6db9208ccbb06eaed6454d25",
+        ),
+    ),
+    (
+        "windows",
+        "x86_64",
+        false,
+        asset("llama-b13385-bin-win-cpu-x64.zip", "151375d72b371fdc4b8eb3c888eae307a38db0a0e37b75c33dfb552edd80ff59"),
+    ),
+    (
+        "windows",
+        "x86_64",
+        true,
+        asset(
+            "llama-b13385-bin-win-vulkan-x64.zip",
+            "ac22c05456292832788abea7e6f904e540d4dd3051be223dee4287c86ba3916e",
+        ),
+    ),
+    (
+        "windows",
+        "aarch64",
+        false,
+        asset("llama-b13385-bin-win-cpu-arm64.zip", "0cce9470c3dc49ede131ab40a621ef5de7c31f9727fcba56cce745caff553955"),
+    ),
+    (
+        "windows",
+        "aarch64",
+        true,
+        asset("llama-b13385-bin-win-cpu-arm64.zip", "0cce9470c3dc49ede131ab40a621ef5de7c31f9727fcba56cce745caff553955"),
+    ),
+];
+
+const fn asset(file: &'static str, sha256: &'static str) -> Asset {
+    Asset { url_base: BASE, file, sha256 }
+}
+
+/// The release asset for a platform, if llama.cpp publishes one.
+pub fn asset_for(os: &str, arch: &str, gpu: bool) -> Option<&'static Asset> {
+    ASSETS.iter().find(|(o, a, g, _)| *o == os && *a == arch && *g == gpu).map(|(_, _, _, asset)| asset)
+}
+
+/// Find `llama-server`: `--llama-server`, then `PATH`, then a managed install (made if missing).
+pub async fn ensure(hw: &Hardware, settings: &Settings) -> Result<PathBuf, String> {
+    if let Some(p) = &settings.llama_server {
+        return if p.is_file() { Ok(p.clone()) } else { Err(format!("llama-server not found at {}", p.display())) };
+    }
+    if let Some(p) = install::which("llama-server") {
+        tracing::info!(path = %p.display(), "using llama-server from PATH");
+        return Ok(p);
+    }
+    let gpu = hw.accel.is_gpu();
+    let Some(asset) = asset_for(std::env::consts::OS, std::env::consts::ARCH, gpu) else {
+        return Err(format!(
+            "llama.cpp publishes no build for {}/{}: install it (e.g. 'brew install llama.cpp') so llama-server is on PATH, \
+             or set CLUSFER_LLAMA_SERVER",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    };
+    let dir = settings.engines_dir().join(asset.file.trim_end_matches(".tar.gz").trim_end_matches(".zip"));
+    if !dir.is_dir() {
+        tracing::info!(build = BUILD, file = asset.file, dir = %dir.display(), "installing llama.cpp");
+    }
+    let dir = install::ensure_extracted(asset, &dir).await?;
+    let bin = install::find_executable(&dir, "llama-server")
+        .ok_or_else(|| format!("no llama-server in {}", dir.display()))?;
+    tracing::info!(path = %bin.display(), "using llama.cpp {BUILD}");
+    Ok(bin)
+}
+
+/// How llama-server loads a source: a local `.gguf` file, a URL, or a Hugging Face repo
+/// (`org/repo[:quant]`).
+fn model_args(source: &str) -> Vec<String> {
+    let flag = if source.starts_with("http://") || source.starts_with("https://") {
+        "--model-url"
+    } else if source.to_ascii_lowercase().ends_with(".gguf") || Path::new(source).is_file() {
+        "--model"
+    } else {
+        "--hf-repo"
+    };
+    vec![flag.into(), source.into()]
+}
+
+/// The llama-server command for one instance.
+pub fn command(
+    spec: &ModelSpec,
+    plan: &Plan,
+    hw: &Hardware,
+    program: &Path,
+    port: u16,
+    settings: &Settings,
+) -> Result<process::Spec, String> {
+    let source = spec.source.as_deref().ok_or_else(|| format!("model '{}': no source", spec.name))?;
+    let max_len = spec.count("max-len")?.unwrap_or(DEFAULT_MAX_LEN);
+    let mut args = model_args(source);
+    let gpu_layers = if hw.accel.is_gpu() { "999" } else { "0" };
+    args.extend(
+        [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--alias",
+            &spec.name,
+            "--parallel",
+            &plan.slots.to_string(),
+            // The context is shared by the slots: each gets max-len.
+            "--ctx-size",
+            &(max_len * plan.slots).to_string(),
+            "--n-gpu-layers",
+            gpu_layers,
+        ]
+        .map(String::from),
+    );
+    args.extend(extra_args(spec));
+    let mut env = vec![
+        ("HF_HOME".to_string(), settings.hf_home.display().to_string()),
+        // Same layout as the Hugging Face hub cache, so llama.cpp and vLLM share downloads.
+        ("LLAMA_CACHE".to_string(), settings.hf_home.join("hub").display().to_string()),
+    ];
+    env.extend(visible_devices(hw.accel, &plan.gpus));
+    if matches!(hw.accel, Accel::Cuda | Accel::Rocm) && !plan.gpus.is_empty() {
+        // The Vulkan build numbers devices itself; usually the same order.
+        let list = plan.gpus.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        env.push(("GGML_VK_VISIBLE_DEVICES".into(), list));
+    }
+    Ok(process::Spec { label: plan.label(), program: program.to_path_buf(), args, env })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Kind, plan};
+    use crate::hw::Gpu;
+    use crate::spec::parse;
+
+    fn settings() -> Settings {
+        Settings {
+            data_dir: "/data".into(),
+            hf_home: "/data/hf".into(),
+            llama_server: None,
+            vllm: None,
+            worker_name: "w".into(),
+        }
+    }
+
+    #[test]
+    fn every_platform_we_ship_has_a_build_except_intel_macs() {
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("macos", "aarch64"),
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+        ] {
+            for gpu in [false, true] {
+                let a = asset_for(os, arch, gpu).unwrap_or_else(|| panic!("{os}/{arch}/{gpu}"));
+                assert!(a.file.contains(BUILD) && a.sha256.len() == 64);
+            }
+        }
+        assert!(asset_for("macos", "x86_64", false).is_none());
+        assert!(asset_for("linux", "x86_64", true).unwrap().file.contains("vulkan"));
+    }
+
+    #[test]
+    fn cpu_command() {
+        let hw = Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 4, mem_mib: 8192 };
+        let spec = parse(r#"tiny=Qwen/Qwen3-0.6B-GGUF:Q8_0,slots=2,max-len=2048,args="--threads 3""#).unwrap();
+        let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
+        assert_eq!(p.kind, Kind::LlamaCpp);
+        let c = command(&spec, p, &hw, Path::new("/bin/llama-server"), 9000, &settings()).unwrap();
+        let line = c.display();
+        assert!(
+            line.starts_with("/bin/llama-server --hf-repo Qwen/Qwen3-0.6B-GGUF:Q8_0 --host 127.0.0.1 --port 9000"),
+            "{line}"
+        );
+        assert!(line.contains("--alias tiny --parallel 2 --ctx-size 4096 --n-gpu-layers 0 --threads 3"), "{line}");
+        assert!(c.env.contains(&("LLAMA_CACHE".into(), "/data/hf/hub".into())));
+        assert!(!c.env.iter().any(|(k, _)| k.contains("VISIBLE")));
+        assert_eq!(c.label, "tiny/0");
+    }
+
+    #[test]
+    fn gpu_command_and_sources() {
+        let hw = Hardware {
+            accel: Accel::Cuda,
+            gpus: vec![Gpu { index: 0, name: "g".into(), mem_mib: 1 }, Gpu { index: 1, name: "g".into(), mem_mib: 1 }],
+            cpus: 4,
+            mem_mib: 8192,
+        };
+        let spec = parse("big=/models/big.gguf,gpus=1").unwrap();
+        let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
+        let c = command(&spec, p, &hw, Path::new("llama-server"), 9001, &settings()).unwrap();
+        assert_eq!(&c.args[..2], &["--model".to_string(), "/models/big.gguf".to_string()]);
+        assert!(c.args.windows(2).any(|w| w == ["--n-gpu-layers", "999"]));
+        assert!(c.env.contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
+        assert!(c.env.contains(&("GGML_VK_VISIBLE_DEVICES".into(), "1".into())));
+        assert_eq!(model_args("https://x/y.gguf")[0], "--model-url");
+    }
+}

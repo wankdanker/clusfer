@@ -1,10 +1,11 @@
 //! `clusfer worker`.
 
+use clusfer_worker::engine::{self, Settings};
+use clusfer_worker::hw::{self, Accel};
 use clusfer_worker::spec::{self, ModelSpec};
-use clusfer_worker::{HttpEngine, Instance, PullOptions, health, pull};
+use clusfer_worker::{PullOptions, pull};
 use clyops::Values;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 /// The models to serve: `--model` flags, else `CLUSFER_MODEL` (`;`-separated).
@@ -22,69 +23,98 @@ pub fn model_specs(v: &Values) -> Result<Vec<ModelSpec>, String> {
     Ok(specs)
 }
 
+/// `--data-dir`, else `/var/lib/clusfer` as root, else the user's data directory.
+fn data_dir(v: &Values) -> PathBuf {
+    match v.str("CLUSFER_DATA_DIR") {
+        "" => default_data_dir(),
+        s => PathBuf::from(s),
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from("/var/lib/clusfer");
+    }
+    if cfg!(windows)
+        && let Some(d) = std::env::var_os("LOCALAPPDATA")
+    {
+        return PathBuf::from(d).join("clusfer");
+    }
+    if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d).join("clusfer");
+    }
+    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        Some(home) => PathBuf::from(home).join(".local").join("share").join("clusfer"),
+        None => PathBuf::from(".clusfer"),
+    }
+}
+
+fn optional_path(v: &Values, var: &str) -> Option<PathBuf> {
+    Some(v.str(var)).filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
 pub async fn run(v: &Values) -> Result<(), String> {
     let specs = model_specs(v)?;
-    let worker_name = match v.str("CLUSFER_WORKER_NAME") {
-        "" => crate::hostname(),
-        s => s.to_string(),
+    let force = match v.str("CLUSFER_ACCEL") {
+        "auto" | "" => None,
+        s => Some(s.parse::<Accel>()?),
     };
+    let hw = hw::detect(force);
+    tracing::info!(hardware = %hw.summary(), "detected");
+    let plans = engine::plan(&specs, &hw)?;
+
+    let data_dir = data_dir(v);
+    let settings = Settings {
+        hf_home: optional_path(v, "CLUSFER_HF_HOME").unwrap_or_else(|| data_dir.join("hf")),
+        data_dir,
+        llama_server: optional_path(v, "CLUSFER_LLAMA_SERVER"),
+        vllm: optional_path(v, "CLUSFER_VLLM"),
+        worker_name: match v.str("CLUSFER_WORKER_NAME") {
+            "" => crate::hostname(),
+            s => s.to_string(),
+        },
+    };
+    let programs = engine::install(&plans, &hw, &settings).await?;
+    if v.bool("CLUSFER_INSTALL_ONLY") {
+        tracing::info!(data_dir = %settings.data_dir.display(), "engines installed");
+        return Ok(());
+    }
+
     let opts = PullOptions {
         stream_replicas: v.int("CLUSFER_STREAM_REPLICAS") as usize,
         drain_timeout: crate::duration(v, "CLUSFER_DRAIN_TIMEOUT")?,
         ..Default::default()
     };
+    // Pull loops stop first and drain their jobs; engines stop after them.
     let shutdown = CancellationToken::new();
+    let stop_engines = CancellationToken::new();
+    let started = engine::start(&specs, &plans, &hw, &programs, &settings, &stop_engines, &shutdown)?;
 
-    // Engines are started here (phase 3); for now only servers run by someone else.
-    let mut instances = Vec::new();
-    for s in &specs {
-        let engine = s.get("engine").unwrap_or("auto");
-        match engine {
-            "external" => {
-                let url = s.get("url").ok_or_else(|| format!("model '{}': engine=external needs url=", s.name))?;
-                let slots = s
-                    .count("slots")?
-                    .ok_or_else(|| format!("model '{}': engine=external needs slots= (jobs in flight)", s.name))?;
-                let healthy = match s.get("health") {
-                    Some("none") => health::always(),
-                    Some(h) => health::poll(h.to_string(), Duration::from_secs(2), shutdown.clone()),
-                    None => health::poll(
-                        format!("{}/health", url.trim_end_matches('/')),
-                        Duration::from_secs(2),
-                        shutdown.clone(),
-                    ),
-                };
-                instances.push(Instance {
-                    model: s.name.clone(),
-                    worker: format!("{worker_name}/{}/0", s.name),
-                    slots,
-                    executor: Arc::new(HttpEngine::new(url)),
-                    healthy,
-                });
-            }
-            other => {
-                return Err(format!(
-                    "model '{}': engine '{other}' is not available yet; use engine=external,url=...,slots=N",
-                    s.name
-                ));
+    let result = async {
+        let client = crate::connect(v, "worker").await?;
+        let mut tasks = Vec::new();
+        for inst in started.instances {
+            tasks.push(tokio::spawn(pull::run(client.clone(), inst, opts.clone(), shutdown.clone())));
+        }
+        crate::shutdown_signal().await;
+        tracing::info!("shutting down");
+        shutdown.cancel();
+        for t in tasks {
+            match t.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "pull loop ended with an error"),
+                Err(e) => tracing::warn!(error = %e, "pull loop panicked"),
             }
         }
+        Ok::<(), String>(())
     }
-
-    let client = crate::connect(v, "worker").await?;
-    let mut tasks = Vec::new();
-    for inst in instances {
-        tasks.push(tokio::spawn(pull::run(client.clone(), inst, opts.clone(), shutdown.clone())));
-    }
-    crate::shutdown_signal().await;
-    tracing::info!("shutting down");
+    .await;
     shutdown.cancel();
-    for t in tasks {
-        match t.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "pull loop ended with an error"),
-            Err(e) => tracing::warn!(error = %e, "pull loop panicked"),
-        }
+    stop_engines.cancel();
+    for s in started.supervisors {
+        let _ = s.await;
     }
-    Ok(())
+    result
 }

@@ -21,10 +21,14 @@ pub fn build() -> Cli {
     // -- worker ----------------------------------------------------------------
     let w = cli.command("worker", "Serve models from this machine: start engines, register, pull jobs");
     w.opt_array("CLUSFER_MODEL_ARG", "model", "m", "A model to serve: name[=source][,key=value...] (repeatable; or CLUSFER_MODEL, several separated by ';')").group("Worker");
-    w.opt("CLUSFER_DATA_DIR", "data-dir", "", "optional", "Where engines are installed (default: ~/.local/share/clusfer, /var/lib/clusfer as root)").rule("path").group("Worker");
+    w.opt("CLUSFER_DATA_DIR", "data-dir", "", "optional", "Where engines are installed (default: /var/lib/clusfer as root, else ~/.local/share/clusfer)").rule("path").group("Worker");
     w.opt("CLUSFER_HF_HOME", "hf-home", "", "optional", "Hugging Face cache for weights (default: <data-dir>/hf)").rule("path").group("Worker");
     w.opt("CLUSFER_WORKER_NAME", "name", "", "optional", "Name of this worker in replies and the registry (default: host name)").group("Worker");
     w.opt("CLUSFER_DRAIN_TIMEOUT", "drain-timeout", "", "300s", "How long shutdown waits for jobs in hand").group("Worker");
+    w.opt("CLUSFER_ACCEL", "accel", "", "auto", "Accelerator to use: auto detects NVIDIA, AMD and Apple GPUs; cpu ignores GPUs").rule("choice:auto,cuda,rocm,metal,cpu").group("Engines");
+    w.opt("CLUSFER_LLAMA_SERVER", "llama-server", "", "optional", "llama-server to run (default: from PATH, else installs llama.cpp)").rule("path").group("Engines");
+    w.opt("CLUSFER_VLLM", "vllm", "", "optional", "vllm to run (default: from PATH, else installs vLLM; NVIDIA on Linux)").rule("path").group("Engines");
+    w.opt("CLUSFER_INSTALL_ONLY", "install-only", "", "flag", "Install the engines the models need, then exit (to bake images and volumes)").group("Engines");
 
     // -- gateway ---------------------------------------------------------------
     let g = cli.command("gateway", "Serve the OpenAI-compatible HTTP API");

@@ -1,7 +1,11 @@
 //! The clusfer worker: engines on localhost, a pull loop per engine instance.
 
+pub mod engine;
 pub mod executor;
 pub mod health;
+pub mod hw;
+pub mod install;
+pub mod process;
 pub mod pull;
 pub mod spec;
 

@@ -49,3 +49,17 @@ jobs:
       - name: Install nats-server
         run: ./scripts/install-nats-server.sh "$NATS_VERSION" "$RUNNER_TEMP/nats" >> "$GITHUB_PATH"
       - run: cargo test --workspace --locked --no-fail-fast
+
+  e2e-llamacpp:
+    name: End to end (llama.cpp on CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nats-server
+        run: ./scripts/install-nats-server.sh "$NATS_VERSION" "$RUNNER_TEMP/nats" >> "$GITHUB_PATH"
+      # The worker installs llama.cpp and downloads a 135M model (about 125 MB in all).
+      - run: cargo test -p clusfer --test llamacpp --locked -- --nocapture
+        env:
+          CLUSFER_E2E_LLAMACPP: "1"

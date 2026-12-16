@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a release binary for TARGET and package it into OUT:
-#   clusfer-<version>-<target>.tar.gz (or .zip on Windows), plus .deb and .rpm for Linux targets,
+#   clusfer-<target>.tar.gz (or .zip on Windows), plus .deb and .rpm for Linux targets,
 #   each with a .sha256 file.
 #   ./scripts/package.sh x86_64-unknown-linux-musl dist
 # Linux targets are cross-compiled with cargo-zigbuild; others use plain cargo.
@@ -8,7 +8,6 @@ set -euo pipefail
 
 target="${1:?usage: $0 TARGET OUTDIR}"
 out="${2:?usage: $0 TARGET OUTDIR}"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 mkdir -p "$out"
 
 case "$target" in
@@ -18,7 +17,8 @@ esac
 
 bin="target/$target/release/clusfer"
 [ -f "$bin.exe" ] && bin="$bin.exe"
-stage="$(mktemp -d)/clusfer-$version-$target"
+# Archives carry no version, so releases/latest/download/<name> always finds the newest.
+stage="$(mktemp -d)/clusfer-$target"
 mkdir -p "$stage"
 cp "$bin" README.md LICENSE "$stage/"
 
@@ -28,11 +28,11 @@ sha() {
 
 case "$target" in
   *-windows-*)
-    archive="$out/clusfer-$version-$target.zip"
+    archive="$out/clusfer-$target.zip"
     (cd "$(dirname "$stage")" && 7z a -tzip -bso0 "$OLDPWD/$archive" "$(basename "$stage")")
     ;;
   *)
-    archive="$out/clusfer-$version-$target.tar.gz"
+    archive="$out/clusfer-$target.tar.gz"
     tar -czf "$archive" -C "$(dirname "$stage")" "$(basename "$stage")"
     ;;
 esac
