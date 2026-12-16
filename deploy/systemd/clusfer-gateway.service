@@ -1,0 +1,27 @@
+[Unit]
+Description=clusfer OpenAI-compatible gateway
+Documentation=https://github.com/wankdanker/clusfer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=clusfer
+Group=clusfer
+# Every setting is an environment variable; set them in this file.
+EnvironmentFile=/etc/clusfer/gateway.env
+ExecStart=/usr/bin/clusfer gateway
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

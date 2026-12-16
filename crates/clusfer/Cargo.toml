@@ -35,3 +35,40 @@ bytes.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+[package.metadata.deb]
+maintainer = "Dan VerWeire"
+copyright = "Dan VerWeire"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+clusfer joins machines into one inference cluster over NATS JetStream. Workers run \
+anywhere and pull jobs for the models they serve; the gateway answers an \
+OpenAI-compatible HTTP API in front of them."""
+section = "net"
+priority = "optional"
+assets = [
+    ["target/release/clusfer", "usr/bin/", "755"],
+    ["../../deploy/systemd/clusfer-worker.service", "lib/systemd/system/clusfer-worker.service", "644"],
+    ["../../deploy/systemd/clusfer-gateway.service", "lib/systemd/system/clusfer-gateway.service", "644"],
+    ["../../deploy/packaging/worker.env", "etc/clusfer/worker.env", "640"],
+    ["../../deploy/packaging/gateway.env", "etc/clusfer/gateway.env", "640"],
+    ["../../deploy/packaging/keys", "etc/clusfer/keys", "640"],
+    ["../../README.md", "usr/share/doc/clusfer/README.md", "644"],
+]
+conf-files = ["/etc/clusfer/worker.env", "/etc/clusfer/gateway.env", "/etc/clusfer/keys"]
+maintainer-scripts = "../../deploy/packaging/debian/"
+
+[package.metadata.generate-rpm]
+summary = "Self-assembling inference cluster on NATS"
+license = "MIT"
+assets = [
+    { source = "target/release/clusfer", dest = "/usr/bin/clusfer", mode = "755" },
+    { source = "../../deploy/systemd/clusfer-worker.service", dest = "/usr/lib/systemd/system/clusfer-worker.service", mode = "644" },
+    { source = "../../deploy/systemd/clusfer-gateway.service", dest = "/usr/lib/systemd/system/clusfer-gateway.service", mode = "644" },
+    { source = "../../deploy/packaging/worker.env", dest = "/etc/clusfer/worker.env", mode = "640", config = "noreplace" },
+    { source = "../../deploy/packaging/gateway.env", dest = "/etc/clusfer/gateway.env", mode = "640", config = "noreplace" },
+    { source = "../../deploy/packaging/keys", dest = "/etc/clusfer/keys", mode = "640", config = "noreplace" },
+    { source = "../../README.md", dest = "/usr/share/doc/clusfer/README.md", mode = "644", doc = true },
+]
+post_install_script = "../../deploy/packaging/rpm/postinstall.sh"
+pre_install_script = "../../deploy/packaging/rpm/preinstall.sh"

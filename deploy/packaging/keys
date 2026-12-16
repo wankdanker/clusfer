@@ -1,0 +1,2 @@
+# API keys accepted by the gateway: one `key_id = sha256-of-key` per line.
+# `clusfer keys add <key-id>` prints a new key and the line to add here.

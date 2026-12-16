@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    if ! getent passwd clusfer >/dev/null; then
+        adduser --system --group --no-create-home --home /var/lib/clusfer --quiet clusfer
+    fi
+    # GPU device access for the worker's engines.
+    for g in video render; do
+        if getent group "$g" >/dev/null; then usermod -a -G "$g" clusfer || true; fi
+    done
+    chown root:clusfer /etc/clusfer/worker.env /etc/clusfer/gateway.env /etc/clusfer/keys
+    chmod 640 /etc/clusfer/worker.env /etc/clusfer/gateway.env /etc/clusfer/keys
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+fi
+exit 0

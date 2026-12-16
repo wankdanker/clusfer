@@ -19,6 +19,22 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
 > (`engine=external`). Starting and installing llama.cpp and vLLM, hardware detection, and Lictor
 > registration come next; see [Roadmap](#roadmap).
 
+## Install
+
+Each [release](https://github.com/wankdanker/clusfer/releases) has one self-contained binary per
+platform: Linux x86_64 and arm64 (static, any distribution), macOS (Intel and Apple Silicon) and
+Windows x86_64, plus `.deb` and `.rpm` packages for Linux and a gateway image at
+`ghcr.io/wankdanker/clusfer`.
+
+The packages install `/usr/bin/clusfer`, a `clusfer` user (added to the `video` and `render`
+groups for GPU access), and two systemd units, neither started. Each reads its environment file:
+
+```bash
+sudo apt install ./clusfer_0.1.0-1_amd64.deb     # or: sudo dnf install ./clusfer-0.1.0-1.x86_64.rpm
+sudoedit /etc/clusfer/worker.env                 # CLUSFER_NATS_URL, CLUSFER_MODEL, ...
+sudo systemctl enable --now clusfer-worker       # or clusfer-gateway, with /etc/clusfer/gateway.env
+```
+
 ## Try it
 
 You need a `nats-server` with JetStream (`nats-server -js`) and any OpenAI-compatible server for
@@ -128,7 +144,13 @@ acknowledges the job. Subjects, headers and stream settings are all in `crates/c
 cargo test --workspace     # integration tests need nats-server on PATH; they skip without it
 CLUSFER_REQUIRE_NATS=1 cargo test --workspace     # fail instead of skipping
 ./scripts/install-nats-server.sh v2.15.3 /tmp/nats     # prints the directory to add to PATH
+./scripts/package.sh x86_64-unknown-linux-musl dist    # a release build, as the release workflow does
 ```
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`: it builds every platform, publishes a
+GitHub release with `SHA256SUMS`, and pushes the multi-arch image. Run it by hand from the Actions
+tab to build everything without publishing. Linux builds need `cargo-zigbuild` (and zig),
+`cargo-deb` and `cargo-generate-rpm`.
 
 ## Roadmap
 
@@ -137,7 +159,7 @@ CLUSFER_REQUIRE_NATS=1 cargo test --workspace     # fail instead of skipping
 2. Lictor registration: each instance registered with its hardware, slots and health; `/v1/models`
    and `clusfer status` from the registry.
 3. Deploy kit: plain Kubernetes manifests (Kustomize, for Flux) for NATS and the gateway, a worker
-   image, a systemd unit, an install script.
+   image, an install script.
 4. Large bodies through the JetStream object store; streamed replies; cancellation on disconnect.
 5. LoRA adapters, each served under its own model name.
 

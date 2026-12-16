@@ -1,0 +1,31 @@
+[Unit]
+Description=clusfer inference worker
+Documentation=https://github.com/wankdanker/clusfer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=clusfer
+Group=clusfer
+# Every setting is an environment variable; set them in this file.
+EnvironmentFile=/etc/clusfer/worker.env
+ExecStart=/usr/bin/clusfer worker
+Restart=on-failure
+RestartSec=5
+# Jobs in hand get --drain-timeout (default 300s) to finish on stop.
+TimeoutStopSec=330
+StateDirectory=clusfer
+Environment=CLUSFER_DATA_DIR=/var/lib/clusfer
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# No PrivateDevices: engines need /dev/nvidia*, /dev/kfd and /dev/dri.
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

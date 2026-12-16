@@ -1,0 +1,9 @@
+# Used by the release workflow: copies the prebuilt static binary for each platform.
+# This is the gateway image (and a base for workers that use engine=external).
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG TARGETARCH
+COPY ${TARGETARCH}/clusfer /usr/bin/clusfer
+ENV CLUSFER_LISTEN=0.0.0.0:8080
+EXPOSE 8080
+ENTRYPOINT ["/usr/bin/clusfer"]
+CMD ["gateway"]
