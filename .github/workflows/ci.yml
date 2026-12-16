@@ -49,6 +49,14 @@ jobs:
       - name: Install nats-server
         run: ./scripts/install-nats-server.sh "$NATS_VERSION" "$RUNNER_TEMP/nats" >> "$GITHUB_PATH"
       - run: cargo test --workspace --locked --no-fail-fast
+        env:
+          CLUSFER_SPEC_SAMPLES: ${{ runner.temp }}
+      # What the gateway writes itself, against OpenAI's published OpenAPI spec.
+      - name: Check responses against the OpenAI spec
+        run: |
+          pip install --quiet pyyaml jsonschema
+          curl -sSfLo "$RUNNER_TEMP/openapi.yaml" https://raw.githubusercontent.com/openai/openai-openapi/master/openapi.yaml
+          python3 scripts/check-openai-spec.py "$RUNNER_TEMP/openapi.yaml" "$RUNNER_TEMP"
 
   e2e-llamacpp:
     name: End to end (llama.cpp on CPU)

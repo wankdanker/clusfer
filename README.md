@@ -19,7 +19,8 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
 > (CPU, Apple Metal, Vulkan on NVIDIA and AMD) and vLLM (NVIDIA), and run several instances and
 > models per machine. llama.cpp on CPU is tested end to end in CI; the vLLM path has not run on a
 > GPU yet. Workers register in Lictor, and `/v1/models` lists what the cluster serves with each
-> model's capabilities. See [Roadmap](#roadmap).
+> model's capabilities. Streamed answers (`"stream": true`) pass through as they are generated,
+> and a request whose client hangs up is stopped. See [Roadmap](#roadmap).
 
 ## Install
 
@@ -157,6 +158,19 @@ quantizations only when they have been checked to answer alike.
 pass the body to the engine unchanged. `GET /metrics` gives Prometheus counters per key and model
 (requests by status, seconds, prompt and completion tokens).
 
+With `"stream": true` the engine's server-sent events reach the client as the engine sends them:
+the worker forwards each chunk over NATS as a numbered frame, and the gateway passes it straight
+on. Until the first chunk, a failure is retried on another worker as usual; after it, the client
+already has part of the answer, so a failure ends the stream with an error event in OpenAI's shape
+(`data: {"error": {...}}`). A gap in the frames (a lost NATS message) or 45 s with no frame (the
+worker died; it sends a ping every 10 s while the engine is quiet) ends it the same way. Token
+usage is counted from the stream's usage chunk (llama.cpp sends one; OpenAI-style engines when
+asked with `stream_options.include_usage`).
+
+When a client hangs up, streaming or not, the gateway cancels its job: it is removed from the
+queue if no worker has it yet, and otherwise the worker closes the engine's connection, which
+stops the generation and frees the slot. Such requests count as status `499` in the metrics.
+
 `GET /v1/models` (and `/v1/models/<id>`) lists every model with at least one healthy instance in
 the cluster, built from the registry rather than from the engines, with what the cluster knows
 about it:
@@ -166,7 +180,11 @@ about it:
   "id": "tiny", "object": "model", "created": 0, "owned_by": "clusfer",
   "max_model_len": 2048, "context_length": 2048,
   "capabilities": { "endpoints": ["chat", "completions", "responses"], "features": ["tools"] },
-  "clusfer": { "instances": 2, "healthy": 2, "slots": 5, "engines": ["llamacpp"], "accels": ["cpu"], "regions": ["home"] }
+  "clusfer": {
+    "instances": 2, "healthy": 2, "slots": 5,
+    "sources": ["unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M"],
+    "engines": ["llamacpp"], "accels": ["cpu"], "regions": ["home"]
+  }
 }
 ```
 
@@ -175,7 +193,15 @@ above (only 2xx counts), so this works for any OpenAI-compatible engine. Feature
 llama.cpp's `/props` (tool calling, parallel tool calls, reasoning, vision, audio and video input)
 or, for other engines, from a probe with `tools` (vLLM only accepts it with tool calling on).
 Since a request can land on any instance, a model lists the endpoints and features *all* its
-healthy instances have, and the smallest context any of them has.
+healthy instances have, and the smallest context any of them has. `sources` is what the
+instances load (the Hugging Face repo and quant, a file or a URL), so more than one entry means
+the name is served by different weights.
+
+What the gateway writes itself (the model list and objects, error bodies, the mid-stream error
+event) is checked in CI against [OpenAI's OpenAPI spec](https://github.com/openai/openai-openapi)
+by `scripts/check-openai-spec.py`; errors carry OpenAI's `type`, `param` and `code` (such as
+`model_not_found`, `invalid_api_key`, `rate_limit_exceeded`). Engine bodies pass through as the
+engine wrote them.
 
 | Situation | Answer |
 |---|---|
@@ -187,21 +213,22 @@ healthy instances have, and the smallest context any of them has.
 | No worker has the model registered | `404` |
 | The model's instances do not answer that endpoint | `400`, naming the endpoints they do |
 | Instances registered but none healthy (loading, restarting) | Queued until one is, or until the deadline |
-| `"stream": true` | `400` for now |
+| Stream breaks off after it started | An error event, then the stream ends |
+| Client hangs up | Job removed from the queue, or stopped on its worker |
 
 ## Status
 
 `clusfer status` (with the same NATS settings) shows the cluster: models with healthy instances,
 slots, context, queue (waiting, running, oldest) and capabilities, then every instance with its
-engine, GPUs, host and region. `--json` prints the same as JSON.
+source, engine, GPUs, host and region. `--json` prints the same as JSON.
 
 ```
 MODEL  HEALTHY  SLOTS  CONTEXT  WAITING  RUNNING  OLDEST  ENDPOINTS                   FEATURES
 tiny   2/2      5      2048     0        0        -       chat,completions,responses  -
 
-INSTANCE       STATUS   ENGINE    ACCEL  GPUS  SLOTS  HOST  REGION
-home-a/tiny/0  passing  llamacpp  cpu    -     2      vm    home
-home-b/tiny/0  passing  llamacpp  cpu    -     3      vm    home
+INSTANCE       STATUS   SOURCE                                      ENGINE    ACCEL  GPUS  SLOTS  HOST  REGION
+home-a/tiny/0  passing  unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M  llamacpp  cpu    -     2      vm    home
+home-b/tiny/0  passing  unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M  llamacpp  cpu    -     3      vm    home
 ```
 
 ## How it works
@@ -209,8 +236,9 @@ home-b/tiny/0  passing  llamacpp  cpu    -     3      vm    home
 Each request is one JetStream message on `jobs.<model>`, in a work-queue stream `JOBS`; every
 worker serving a model shares one durable pull consumer, `w-<model>`. A worker fetches only as
 many jobs as it has free slots, so fast and slow machines balance themselves. It posts the body to
-its engine, publishes the engine's status and body to the gateway's reply subject, then
-acknowledges the job. Subjects, headers and stream settings are all in `crates/clusfer-proto`.
+its engine, publishes the engine's status and body to the gateway's reply subject (or, for a
+streamed answer, a start frame, the chunks and an end frame), then acknowledges the job. A gateway
+whose client went away publishes on `cancel.<job id>`. Subjects, headers and stream settings are all in `crates/clusfer-proto`.
 
 Every worker embeds a [Lictor](https://github.com/wankdanker/lictor) agent on its own NATS
 connection and registers each instance (service `clusfer`, namespace `clusfer`) with its model,
@@ -250,8 +278,11 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
    capabilities; `/v1/models` and `clusfer status` from the registry.
 3. Deploy kit: plain Kubernetes manifests (Kustomize, for Flux) for NATS and the gateway, a worker
    image, an install script.
-4. Large bodies through the JetStream object store; streamed replies; cancellation on disconnect.
-5. LoRA adapters, each served under its own model name.
+4. ~~Streamed replies and cancellation on disconnect~~ (done). Still to do: large bodies through
+   the JetStream object store.
+5. Session affinity: send a conversation's requests to the instance that already holds its
+   prompt in cache.
+6. LoRA adapters, each served under its own model name.
 
 ## License
 

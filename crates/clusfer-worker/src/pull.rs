@@ -3,9 +3,9 @@
 //! runs each on its own task, and turns the outcome into a reply plus an ack,
 //! or a delayed redelivery.
 
-use crate::executor::{ExecError, Executor};
+use crate::executor::{Body, ExecError, Executor};
 use async_nats::jetstream::{self, AckKind, consumer::PullConsumer};
-use clusfer_proto::{self as proto, Job, Reply, limits};
+use clusfer_proto::{self as proto, Frame, Job, Reply, limits};
 use futures::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,7 +183,7 @@ pub async fn run(
 /// What became of one delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Replied and acknowledged.
+    /// Replied (whole or streamed) and acknowledged.
     Replied(u16),
     /// Failed on its last delivery; a 502 was sent.
     Failed,
@@ -191,6 +191,29 @@ pub enum Outcome {
     Retried,
     /// Unreadable; terminated without a reply.
     Dropped,
+    /// The gateway's client went away; stopped and acknowledged without a reply.
+    Cancelled,
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Resolves when the job's cancel message arrives (never, if subscribing failed).
+async fn cancelled(sub: &mut Option<async_nats::Subscriber>) {
+    match sub {
+        Some(s) => {
+            if s.next().await.is_none() {
+                std::future::pending::<()>().await
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// Run one delivered job to its outcome.
@@ -214,9 +237,11 @@ pub async fn handle(
         tracing::info!(job = %job.id, "deadline passed before it ran; not running it");
         return finish(client, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed in the queue")).await;
     }
+    // Listen for the gateway giving up on this job before starting it.
+    let mut cancel = client.subscribe(proto::cancel_subject(&job.id)).await.ok();
 
-    // Keep JetStream from redelivering a long job while it is still running.
-    let progress = {
+    // Keep JetStream from redelivering a long job (or a long stream) while it is still running.
+    let _progress = AbortOnDrop({
         let msg = msg.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(progress_every);
@@ -228,35 +253,129 @@ pub async fn handle(
                 }
             }
         })
+    });
+    let result = tokio::select! {
+        r = executor.run(&job) => r,
+        _ = cancelled(&mut cancel) => return cancel_job(&msg, &job).await,
     };
-    let result = executor.run(&job, worker).await;
-    progress.abort();
 
     let last_try = delivered >= limits::MAX_DELIVER;
     match result {
-        Ok(reply) if reply.status < 500 => finish(client, &msg, &job, reply).await,
+        Ok(resp) if resp.status < 500 => match resp.body {
+            Body::Whole(_) => match resp.into_reply(worker).await {
+                Ok(reply) => finish(client, &msg, &job, reply).await,
+                Err(e) => retry_or_fail(client, &msg, &job, worker, delivered, last_try, e.to_string()).await,
+            },
+            Body::Stream(chunks) => {
+                stream_out(client, &msg, &job, worker, resp.status, resp.content_type, resp.started, chunks, cancel)
+                    .await
+            }
+        },
         Err(ExecError::Deadline) => {
             finish(client, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed while running")).await
         }
-        failed => {
-            let detail = match failed {
-                Ok(r) => format!("engine answered {}: {}", r.status, String::from_utf8_lossy(&r.body)),
-                Err(e) => e.to_string(),
+        Ok(resp) => {
+            let status = resp.status;
+            let detail = match resp.into_reply(worker).await {
+                Ok(r) => format!("engine answered {status}: {}", String::from_utf8_lossy(&r.body)),
+                Err(e) => format!("engine answered {status}, then: {e}"),
             };
-            if last_try {
-                tracing::warn!(job = %job.id, delivered, %detail, "failed on its last delivery");
-                let message = format!("failed after {delivered} attempts; last: {detail}");
-                match finish(client, &msg, &job, Reply::error(502, worker, "upstream_error", &message)).await {
-                    Outcome::Replied(_) => Outcome::Failed,
-                    other => other,
+            retry_or_fail(client, &msg, &job, worker, delivered, last_try, detail).await
+        }
+        Err(e) => retry_or_fail(client, &msg, &job, worker, delivered, last_try, e.to_string()).await,
+    }
+}
+
+async fn retry_or_fail(
+    client: &async_nats::Client,
+    msg: &jetstream::Message,
+    job: &Job,
+    worker: &str,
+    delivered: i64,
+    last_try: bool,
+    detail: String,
+) -> Outcome {
+    if last_try {
+        tracing::warn!(job = %job.id, delivered, %detail, "failed on its last delivery");
+        let message = format!("failed after {delivered} attempts; last: {detail}");
+        match finish(client, msg, job, Reply::error(502, worker, "upstream_error", &message)).await {
+            Outcome::Replied(_) => Outcome::Failed,
+            other => other,
+        }
+    } else {
+        tracing::info!(job = %job.id, delivered, %detail, "failed; offering it again");
+        let _ = msg.ack_with(AckKind::Nak(Some(limits::RETRY_DELAY))).await;
+        Outcome::Retried
+    }
+}
+
+async fn cancel_job(msg: &jetstream::Message, job: &Job) -> Outcome {
+    tracing::info!(job = %job.id, "cancelled by the gateway (its client went away)");
+    let _ = msg.ack().await;
+    Outcome::Cancelled
+}
+
+/// Forward a streamed answer as frames: start, the engine's chunks (pings while it is
+/// quiet), end. Once the start frame is out the job is not retried: the client already
+/// has part of the answer, so a failure ends the stream with an error instead.
+#[allow(clippy::too_many_arguments)]
+async fn stream_out(
+    client: &async_nats::Client,
+    msg: &jetstream::Message,
+    job: &Job,
+    worker: &str,
+    status: u16,
+    content_type: String,
+    started: std::time::Instant,
+    mut chunks: futures::stream::BoxStream<'static, Result<bytes::Bytes, ExecError>>,
+    mut cancel: Option<async_nats::Subscriber>,
+) -> Outcome {
+    let mut seq = 0u64;
+    let send = |frame: Frame, seq: &mut u64| {
+        let (h, body) = frame.encode(*seq);
+        *seq += 1;
+        client.publish_with_headers(job.reply_to.clone(), h, body)
+    };
+    if let Err(e) = send(Frame::Start { status, content_type, worker: worker.to_string() }, &mut seq).await {
+        tracing::warn!(job = %job.id, error = %e, "could not start the reply; leaving the job for redelivery");
+        return Outcome::Retried;
+    }
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + limits::PING_EVERY, limits::PING_EVERY);
+    let error = loop {
+        tokio::select! {
+            next = tokio::time::timeout(limits::ENGINE_IDLE, chunks.next()) => match next {
+                Ok(Some(Ok(bytes))) => {
+                    for piece in bytes.chunks(limits::MAX_FRAME) {
+                        if send(Frame::Data(bytes.slice_ref(piece)), &mut seq).await.is_err() {
+                            break;
+                        }
+                    }
+                    ping.reset();
                 }
-            } else {
-                tracing::info!(job = %job.id, delivered, %detail, "failed; offering it again");
-                let _ = msg.ack_with(AckKind::Nak(Some(limits::RETRY_DELAY))).await;
-                Outcome::Retried
+                Ok(Some(Err(e))) => break Some(e.to_string()),
+                Ok(None) => break None,
+                Err(_) => break Some(format!("the engine sent nothing for {}s", limits::ENGINE_IDLE.as_secs())),
+            },
+            _ = ping.tick() => {
+                let _ = send(Frame::Ping, &mut seq).await;
+            }
+            _ = cancelled(&mut cancel) => {
+                drop(chunks);
+                return cancel_job(msg, job).await;
             }
         }
+    };
+    if let Some(e) = &error {
+        tracing::warn!(job = %job.id, error = %e, "stream broke off");
     }
+    drop(chunks);
+    let engine_ms = started.elapsed().as_millis() as u64;
+    let _ = send(Frame::End { error, engine_ms }, &mut seq).await;
+    let _ = client.flush().await;
+    if let Err(e) = msg.ack().await {
+        tracing::warn!(job = %job.id, error = %e, "ack failed; the job may run again");
+    }
+    Outcome::Replied(status)
 }
 
 /// Send the reply, then acknowledge: a job leaves the queue only once answered.

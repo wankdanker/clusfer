@@ -108,6 +108,9 @@ pub struct ModelSummary {
     pub endpoints: Option<BTreeSet<String>>,
     /// Features every probed healthy instance has.
     pub features: Option<BTreeSet<String>>,
+    /// What the instances load: a Hugging Face repo (with its GGUF quant), a file or a URL.
+    /// More than one means the name is served by different weights.
+    pub sources: BTreeSet<String>,
     pub engines: BTreeSet<String>,
     pub accels: BTreeSet<String>,
     pub regions: BTreeSet<String>,
@@ -138,7 +141,8 @@ pub fn summarize(instances: &[ServiceInstance]) -> BTreeMap<String, ModelSummary
             s.healthy += 1;
             s.slots += num(i, meta::SLOTS).unwrap_or(0) as usize;
         }
-        for (set, key) in [(&mut s.engines, meta::ENGINE), (&mut s.accels, meta::ACCEL)] {
+        for (set, key) in [(&mut s.sources, meta::SOURCE), (&mut s.engines, meta::ENGINE), (&mut s.accels, meta::ACCEL)]
+        {
             if let Some(v) = i.metadata.get(key).filter(|v| !v.is_empty()) {
                 set.insert(v.clone());
             }
@@ -178,6 +182,9 @@ mod tests {
         metadata.insert(meta::SLOTS.to_string(), slots.to_string());
         metadata.insert(meta::ENGINE.to_string(), engine.to_string());
         metadata.insert(meta::ACCEL.to_string(), "cpu".to_string());
+        if model == "tiny" {
+            metadata.insert(meta::SOURCE.to_string(), "org/tiny-GGUF:Q4_K_M".to_string());
+        }
         if let Some(c) = ctx {
             metadata.insert(meta::CONTEXT_LENGTH.to_string(), c.to_string());
             // Instances that report a context in these tests were also probed.
@@ -218,6 +225,7 @@ mod tests {
         assert_eq!((tiny.instances, tiny.healthy, tiny.slots), (3, 2, 6));
         assert_eq!(tiny.context_length, Some(2048), "the loading instance's 1024 does not count");
         assert_eq!(tiny.engines.iter().cloned().collect::<Vec<_>>(), vec!["llamacpp", "vllm"]);
+        assert_eq!(tiny.sources.iter().cloned().collect::<Vec<_>>(), vec!["org/tiny-GGUF:Q4_K_M"]);
         let set = |v: &[&str]| Some(v.iter().map(|x| x.to_string()).collect::<BTreeSet<_>>());
         assert_eq!(tiny.endpoints, set(&["chat", "completions"]), "only what both healthy instances answer");
         assert_eq!(tiny.features, set(&["tools"]));

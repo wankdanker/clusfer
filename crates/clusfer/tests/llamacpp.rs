@@ -126,6 +126,26 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     assert!(body["choices"][0]["message"]["content"].as_str().is_some_and(|c| !c.is_empty()), "{body}");
     assert!(worker == "a/tiny/0" || worker == "b/tiny/0", "{worker}");
 
+    // A streamed answer: several chunks of deltas, then [DONE].
+    let resp = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "model": "tiny", "stream": true, "max_tokens": 16,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "Count from one to ten"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{}", logs());
+    assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    let text = resp.text().await.unwrap();
+    let deltas = text.matches("\"delta\"").count();
+    assert!(deltas >= 4, "expected several deltas, got {deltas}:\n{text}");
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+    assert!(text.contains("\"usage\""), "{text}");
+
     // Both workers serve once both are loaded.
     let mut seen = std::collections::BTreeSet::new();
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -155,6 +175,7 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     assert_eq!(model["id"], "tiny");
     assert_eq!(model["clusfer"]["slots"], 4, "{model}");
     assert_eq!(model["max_model_len"], 1024, "{model}");
+    assert_eq!(model["clusfer"]["sources"], json!(["unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M"]), "{model}");
     let endpoints = model["capabilities"]["endpoints"].as_array().unwrap();
     assert!(endpoints.contains(&json!("chat")) && endpoints.contains(&json!("completions")), "{model}");
     assert!(!endpoints.contains(&json!("embeddings")), "started without --embeddings: {model}");

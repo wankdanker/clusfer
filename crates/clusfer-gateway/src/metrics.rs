@@ -84,6 +84,36 @@ pub fn usage(body: &[u8]) -> Option<(u64, u64)> {
     b.usage.map(|u| (u.prompt_tokens, u.completion_tokens))
 }
 
+/// Finds the usage in a streamed (server-sent events) answer: the last `data:` event that
+/// carries one (OpenAI sends it with `stream_options.include_usage`; llama.cpp always does).
+#[derive(Default)]
+pub struct SseUsage {
+    line: Vec<u8>,
+    usage: Option<(u64, u64)>,
+}
+
+impl SseUsage {
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                if let Some(data) = line.strip_prefix(b"data:")
+                    && data.windows(7).any(|w| w == b"\"usage\"")
+                    && let Some(u) = usage(data.trim_ascii())
+                {
+                    self.usage = Some(u);
+                }
+            } else if self.line.len() < 1 << 20 {
+                self.line.push(b);
+            }
+        }
+    }
+
+    pub fn get(&self) -> Option<(u64, u64)> {
+        self.usage
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +129,14 @@ mod tests {
         let text = m.render();
         assert!(text.contains(r#"clusfer_requests_total{key="vidx",model="q",status="200"} 1"#), "{text}");
         assert!(text.contains(r#"clusfer_tokens_total{key="vidx",model="q",kind="completion"} 7"#), "{text}");
+    }
+
+    #[test]
+    fn usage_from_a_stream() {
+        let mut u = SseUsage::default();
+        u.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[],\"usa");
+        assert_eq!(u.get(), None);
+        u.feed(b"ge\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n");
+        assert_eq!(u.get(), Some((3, 2)));
     }
 }

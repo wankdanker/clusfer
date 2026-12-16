@@ -38,29 +38,80 @@ enum Mode {
     Ok,
     Fail,
     Sleep(Duration),
+    /// Streams a chunk every 100 ms and never finishes.
+    Endless,
 }
 
 struct Stub {
     url: String,
     hits: Arc<AtomicUsize>,
+    /// Streams the client (the worker) closed before they finished.
+    hung_up: Arc<AtomicUsize>,
+}
+
+/// Counts a stream dropped before its end.
+struct HangUp(Arc<AtomicUsize>, bool);
+
+impl Drop for HangUp {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// An OpenAI-style event stream: three words 300 ms apart, a usage chunk and `[DONE]`;
+/// with `endless`, a word every 100 ms forever.
+fn sse(name: &'static str, endless: bool, hung_up: Arc<AtomicUsize>) -> axum::response::Response {
+    let words = ["one", "two", "three"];
+    let body = futures::stream::unfold((0usize, HangUp(hung_up, false)), move |(i, mut guard)| async move {
+        let event = if endless {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            json!({"choices": [{"delta": {"content": "more"}}]}).to_string()
+        } else if i < words.len() {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            json!({"choices": [{"delta": {"content": words[i]}}], "served_by": name}).to_string()
+        } else if i == words.len() {
+            json!({"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 3}}).to_string()
+        } else if i == words.len() + 1 {
+            guard.1 = true;
+            "[DONE]".to_string()
+        } else {
+            return None;
+        };
+        Some((Ok::<_, std::convert::Infallible>(format!("data: {event}\n\n")), (i + 1, guard)))
+    });
+    axum::response::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(axum::body::Body::from_stream(body))
+        .unwrap()
 }
 
 async fn stub(mode: Mode, name: &'static str) -> Stub {
+    use axum::response::IntoResponse;
     #[derive(Clone)]
     struct S {
         mode: Mode,
         name: &'static str,
         hits: Arc<AtomicUsize>,
+        hung_up: Arc<AtomicUsize>,
     }
-    async fn chat(State(s): State<S>, body: axum::body::Bytes) -> (StatusCode, axum::Json<Value>) {
+    async fn chat(State(s): State<S>, body: axum::body::Bytes) -> axum::response::Response {
         s.hits.fetch_add(1, Ordering::SeqCst);
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         match s.mode {
             Mode::Fail => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": {"message": "boom"}})));
+                return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": {"message": "boom"}})))
+                    .into_response();
             }
             Mode::Sleep(d) => tokio::time::sleep(d).await,
+            Mode::Endless => return sse(s.name, true, s.hung_up.clone()),
             Mode::Ok => {}
+        }
+        if req["stream"] == true {
+            return sse(s.name, false, s.hung_up.clone());
         }
         (
             StatusCode::OK,
@@ -72,16 +123,18 @@ async fn stub(mode: Mode, name: &'static str) -> Stub {
                 "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
             })),
         )
+            .into_response()
     }
     let hits = Arc::new(AtomicUsize::new(0));
+    let hung_up = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/health", get(|| async { "ok" }))
-        .with_state(S { mode, name, hits: hits.clone() });
+        .with_state(S { mode, name, hits: hits.clone(), hung_up: hung_up.clone() });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Stub { url, hits }
+    Stub { url, hits, hung_up }
 }
 
 struct Gw {
@@ -253,6 +306,9 @@ async fn request_round_trip_and_metering() {
 
     let models = models(&gw).await;
     assert_eq!(models["data"][0]["id"], "tiny", "{models}");
+    if let Ok(dir) = std::env::var("CLUSFER_SPEC_SAMPLES") {
+        std::fs::write(format!("{dir}/models.json"), models.to_string()).unwrap();
+    }
 
     let metrics = reqwest::get(format!("{}/metrics", gw.url)).await.unwrap().text().await.unwrap();
     assert!(metrics.contains(r#"clusfer_tokens_total{key="default",model="tiny",kind="prompt"} 11"#), "{metrics}");
@@ -260,7 +316,7 @@ async fn request_round_trip_and_metering() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rejects_bad_keys_unknown_models_and_streaming() {
+async fn rejects_bad_keys_and_unknown_models() {
     setup();
     let Some(server) = nats() else { return };
     let gw = gateway(&server.url(), |_| {}).await;
@@ -269,14 +325,130 @@ async fn rejects_bad_keys_unknown_models_and_streaming() {
     let (status, _, body) = chat(&gw, "nobody-serves-this", Some(KEY)).await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["type"], "invalid_request_error");
-    let resp = reqwest::Client::new()
+    // OpenAI's Error object: `param` and `code` are required, as strings or null.
+    assert_eq!(body["error"]["code"], "model_not_found");
+    assert!(body["error"]["param"].is_null() && body["error"].get("param").is_some(), "{body}");
+    if let Ok(dir) = std::env::var("CLUSFER_SPEC_SAMPLES") {
+        std::fs::write(format!("{dir}/error.json"), body.to_string()).unwrap();
+    }
+}
+
+fn stream_request(gw: &Gw, model: &str) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
         .post(format!("{}/v1/chat/completions", gw.url))
         .bearer_auth(KEY)
-        .json(&json!({"model": "tiny", "stream": true, "messages": []}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status().as_u16(), 400);
+        .json(&json!({"model": model, "stream": true, "messages": [{"role": "user", "content": "hello"}]}))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streamed_answer_arrives_as_the_engine_sends_it() {
+    setup();
+    let Some(server) = nats() else { return };
+    let engine = stub(Mode::Ok, "a").await;
+    let _w = worker(&server.url(), "tiny", "host-a/tiny/0", &engine, 2, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "tiny").await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "tiny").await;
+
+    let sent = Instant::now();
+    let resp = stream_request(&gw, "tiny").send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    assert_eq!(resp.headers()["x-clusfer-worker"], "host-a/tiny/0");
+    let mut chunks = resp.bytes_stream();
+    let mut text = String::new();
+    let mut first_word_at = None;
+    while let Some(chunk) = chunks.next().await {
+        text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        if first_word_at.is_none() && text.contains("\"one\"") {
+            first_word_at = Some(sent.elapsed());
+        }
+    }
+    // The engine takes 600 ms over its three words; the first must not wait for the last.
+    let first = first_word_at.expect("the first word");
+    assert!(first < Duration::from_millis(450), "the first word took {first:?}: buffered, not streamed");
+    assert!(sent.elapsed() >= Duration::from_millis(600));
+    let events: Vec<&str> = text.split("\n\n").filter(|e| !e.is_empty()).collect();
+    assert_eq!(events.len(), 5, "{text}");
+    assert!(events[1].contains("\"two\"") && events[2].contains("\"three\""), "{text}");
+    assert_eq!(events[4], "data: [DONE]");
+
+    // Usage comes from the stream's usage chunk.
+    let metrics = reqwest::get(format!("{}/metrics", gw.url)).await.unwrap().text().await.unwrap();
+    assert!(metrics.contains(r#"clusfer_tokens_total{key="default",model="tiny",kind="completion"} 3"#), "{metrics}");
+    assert!(metrics.contains(r#"clusfer_requests_total{key="default",model="tiny",status="200"} 1"#), "{metrics}");
+
+    // Non-streaming requests are unchanged.
+    let (status, _, body) = chat(&gw, "tiny", Some(KEY)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["echo"], "hello");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_hangs_up_stops_its_job() {
+    setup();
+    let Some(server) = nats() else { return };
+    let engine = stub(Mode::Endless, "a").await;
+    // One slot, so a second request waits in the queue behind the first.
+    let _w = worker(&server.url(), "tiny", "host-a/tiny/0", &engine, 1, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "tiny").await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "tiny").await;
+
+    let resp = stream_request(&gw, "tiny").send().await.unwrap();
+    let mut chunks = resp.bytes_stream();
+    let first = chunks.next().await.unwrap().unwrap();
+    assert!(std::str::from_utf8(&first).unwrap().contains("more"));
+
+    // A second request gives up while it is still queued.
+    let queued = stream_request(&gw, "tiny").timeout(Duration::from_millis(500)).send().await;
+    assert!(queued.is_err(), "the second request should still be queued");
+
+    // The first client hangs up: the worker closes the engine's stream.
+    drop(chunks);
+    for _ in 0..100 {
+        if engine.hung_up.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(engine.hung_up.load(Ordering::SeqCst), 1, "the engine's stream was not closed");
+    // The queued request was removed, so the engine never sees it, though its slot is free.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(engine.hits.load(Ordering::SeqCst), 1, "a request nobody waits for still ran");
+    let metrics = reqwest::get(format!("{}/metrics", gw.url)).await.unwrap().text().await.unwrap();
+    assert!(metrics.contains(r#"clusfer_requests_total{key="default",model="tiny",status="499"} 2"#), "{metrics}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_in_a_stream_ends_it_with_an_error_event() {
+    setup();
+    let Some(server) = nats() else { return };
+    let engine = stub(Mode::Endless, "a").await;
+    let stop = worker(&server.url(), "tiny", "host-a/tiny/0", &engine, 1, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "tiny").await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "tiny").await;
+    let resp = stream_request(&gw, "tiny").send().await.unwrap();
+    let mut chunks = resp.bytes_stream();
+    chunks.next().await.unwrap().unwrap();
+    // A frame goes missing: the gateway sees the gap and ends the stream with an error event.
+    let client = async_nats::connect(server.url()).await.unwrap();
+    let id = gw.gw.config().gateway_id.clone();
+    let mut sub = client.subscribe(format!("replies.{id}.>")).await.unwrap();
+    let subject = sub.next().await.unwrap().subject;
+    let (h, body) = clusfer_proto::Frame::Data("data: {}\n\n".into()).encode(1_000_000);
+    client.publish_with_headers(subject, h, body).await.unwrap();
+    let mut text = String::new();
+    while let Some(Ok(c)) = chunks.next().await {
+        text.push_str(std::str::from_utf8(&c).unwrap());
+    }
+    assert!(text.contains("lost part of the stream"), "{text}");
+    if let Ok(dir) = std::env::var("CLUSFER_SPEC_SAMPLES") {
+        let event = text.split("\n\n").find(|e| e.contains("lost part")).unwrap();
+        std::fs::write(format!("{dir}/stream_error.json"), event.trim_start_matches("data: ")).unwrap();
+    }
+    stop.cancel();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

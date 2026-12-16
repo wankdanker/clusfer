@@ -1,8 +1,11 @@
 //! The clusfer wire protocol.
 //!
 //! A request becomes one JetStream message on `jobs.<model>`; the worker that
-//! runs it answers with one core-NATS message on the job's reply subject. The
-//! HTTP body passes through untouched in both directions; everything else
+//! runs it answers on the job's reply subject with core-NATS messages: one
+//! [`Reply`] for a whole answer, or a sequence of [`Frame`]s (start, data...,
+//! end) when the engine streams (server-sent events). A gateway whose client
+//! went away publishes on `cancel.<job id>` so the worker stops the engine.
+//! The HTTP body passes through untouched in both directions; everything else
 //! rides in headers. Every subject, header and stream setting is defined here
 //! and nowhere else.
 
@@ -20,6 +23,8 @@ pub const STREAM: &str = "JOBS";
 pub const JOBS_PREFIX: &str = "jobs";
 /// Subject prefix of replies: `replies.<gateway id>.<job id>`.
 pub const REPLIES_PREFIX: &str = "replies";
+/// Subject prefix of cancellations: `cancel.<job id>`.
+pub const CANCEL_PREFIX: &str = "cancel";
 /// Object store for bodies too large to go inline (not yet used by the MVP).
 pub const BODIES_BUCKET: &str = "bodies";
 
@@ -43,6 +48,10 @@ pub mod header {
     pub const ENGINE_MS: &str = "Clusfer-Engine-Ms";
     /// Passed through in both directions.
     pub const CONTENT_TYPE: &str = "Content-Type";
+    /// On streamed replies: `start`, `data`, `ping` or `end`. Absent on a whole [`Reply`](super::Reply).
+    pub const FRAME: &str = "Clusfer-Frame";
+    /// On streamed replies: 0 for `start`, then one more per frame, so a gap is noticed.
+    pub const SEQ: &str = "Clusfer-Seq";
     /// JetStream's de-duplication header.
     pub const NATS_MSG_ID: &str = "Nats-Msg-Id";
 }
@@ -67,6 +76,14 @@ pub mod limits {
     pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
     /// Jobs nobody picked up in this long are dropped by the stream.
     pub const MAX_AGE: Duration = Duration::from_secs(600);
+    /// A worker streaming a reply sends a `ping` frame after this long without one.
+    pub const PING_EVERY: Duration = Duration::from_secs(10);
+    /// A gateway gives up on a stream after this long without a frame (the worker died).
+    pub const STREAM_IDLE: Duration = Duration::from_secs(45);
+    /// A worker gives up on an engine that sends nothing for this long mid-stream.
+    pub const ENGINE_IDLE: Duration = Duration::from_secs(300);
+    /// Largest data frame; a bigger engine chunk is split (NATS's default payload limit is 1 MiB).
+    pub const MAX_FRAME: usize = 256 * 1024;
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -110,6 +127,11 @@ pub fn reply_wildcard(gateway_id: &str) -> String {
 /// The reply subject of one job.
 pub fn reply_subject(gateway_id: &str, job_id: &str) -> String {
     format!("{REPLIES_PREFIX}.{gateway_id}.{job_id}")
+}
+
+/// The subject a gateway publishes on to stop a job whose client went away.
+pub fn cancel_subject(job_id: &str) -> String {
+    format!("{CANCEL_PREFIX}.{job_id}")
 }
 
 /// The job id at the end of a reply subject.
@@ -217,9 +239,11 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// A JSON error reply in the OpenAI error shape, made by clusfer rather than the engine.
+    /// A JSON error reply in the OpenAI error shape, made by clusfer rather than the engine
+    /// (`param` and `code` are required there, as strings or null).
     pub fn error(status: u16, worker: &str, kind: &str, message: &str) -> Reply {
-        let body = format!(r#"{{"error":{{"message":{},"type":"{kind}","code":{status}}}}}"#, json_string(message));
+        let body =
+            format!(r#"{{"error":{{"message":{},"type":"{kind}","param":null,"code":null}}}}"#, json_string(message));
         Reply {
             status,
             content_type: "application/json".into(),
@@ -249,6 +273,86 @@ impl Reply {
             engine_ms: optional(h, header::ENGINE_MS).and_then(|s| s.parse().ok()).unwrap_or(0),
             body,
         })
+    }
+}
+
+/// One message of a streamed reply. Frames of a job are published in order from one
+/// connection, which core NATS keeps in order; [`header::SEQ`] catches any that are lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// The engine accepted the request and is streaming: what the HTTP response starts with.
+    Start { status: u16, content_type: String, worker: String },
+    /// Bytes of the body, passed through as the engine sent them.
+    Data(Bytes),
+    /// Nothing to send for a while; the worker is still there.
+    Ping,
+    /// The stream is over. `error` is set when it broke off (the engine failed or went idle).
+    End { error: Option<String>, engine_ms: u64 },
+}
+
+impl Frame {
+    /// Headers and payload for publishing this frame as number `seq`.
+    pub fn encode(&self, seq: u64) -> (HeaderMap, Bytes) {
+        let mut h = HeaderMap::new();
+        h.insert(header::SEQ, seq.to_string().as_str());
+        let (kind, body) = match self {
+            Frame::Start { status, content_type, worker } => {
+                h.insert(header::STATUS, status.to_string().as_str());
+                h.insert(header::CONTENT_TYPE, content_type.as_str());
+                h.insert(header::WORKER, worker.as_str());
+                ("start", Bytes::new())
+            }
+            Frame::Data(b) => ("data", b.clone()),
+            Frame::Ping => ("ping", Bytes::new()),
+            Frame::End { error, engine_ms } => {
+                h.insert(header::ENGINE_MS, engine_ms.to_string().as_str());
+                ("end", error.clone().map(Bytes::from).unwrap_or_default())
+            }
+        };
+        h.insert(header::FRAME, kind);
+        (h, body)
+    }
+}
+
+/// Whatever arrives on a reply subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyMsg {
+    Whole(Reply),
+    Frame(u64, Frame),
+}
+
+impl ReplyMsg {
+    pub fn decode(headers: Option<&HeaderMap>, body: Bytes) -> Result<ReplyMsg, ProtoError> {
+        let empty = HeaderMap::new();
+        let h = headers.unwrap_or(&empty);
+        let Some(kind) = optional(h, header::FRAME) else {
+            return Reply::decode(headers, body).map(ReplyMsg::Whole);
+        };
+        let seq = required(h, header::SEQ)?;
+        let seq = seq.parse().map_err(|_| ProtoError::InvalidHeader(header::SEQ, seq))?;
+        let frame = match kind.as_str() {
+            "start" => {
+                let status = required(h, header::STATUS)?;
+                Frame::Start {
+                    status: status.parse().map_err(|_| ProtoError::InvalidHeader(header::STATUS, status))?,
+                    content_type: optional(h, header::CONTENT_TYPE).unwrap_or_else(|| "text/event-stream".into()),
+                    worker: optional(h, header::WORKER).unwrap_or_default(),
+                }
+            }
+            "data" => Frame::Data(body),
+            "ping" => Frame::Ping,
+            "end" => Frame::End {
+                error: (!body.is_empty()).then(|| String::from_utf8_lossy(&body).into_owned()),
+                engine_ms: optional(h, header::ENGINE_MS).and_then(|s| s.parse().ok()).unwrap_or(0),
+            },
+            _ => return Err(ProtoError::InvalidHeader(header::FRAME, kind)),
+        };
+        Ok(ReplyMsg::Frame(seq, frame))
+    }
+
+    /// `true` for the last message a job sends.
+    pub fn is_last(&self) -> bool {
+        matches!(self, ReplyMsg::Whole(_) | ReplyMsg::Frame(_, Frame::End { .. }))
     }
 }
 
@@ -337,7 +441,32 @@ mod tests {
         let back = Reply::decode(Some(&r.headers()), r.body.clone()).unwrap();
         assert_eq!(back, r);
         let v = std::str::from_utf8(&r.body).unwrap();
-        assert_eq!(v, r#"{"error":{"message":"engine said \"no\"\n","type":"upstream_error","code":502}}"#);
+        assert_eq!(
+            v,
+            r#"{"error":{"message":"engine said \"no\"\n","type":"upstream_error","param":null,"code":null}}"#
+        );
+    }
+
+    #[test]
+    fn frames_round_trip() {
+        let frames = [
+            Frame::Start { status: 200, content_type: "text/event-stream".into(), worker: "w/m/0".into() },
+            Frame::Data(Bytes::from_static(b"data: {}\n\n")),
+            Frame::Ping,
+            Frame::End { error: None, engine_ms: 12 },
+            Frame::End { error: Some("engine went quiet".into()), engine_ms: 3 },
+        ];
+        for (seq, f) in frames.into_iter().enumerate() {
+            let (h, body) = f.encode(seq as u64);
+            let back = ReplyMsg::decode(Some(&h), body).unwrap();
+            assert_eq!(back.is_last(), matches!(f, Frame::End { .. }));
+            assert_eq!(back, ReplyMsg::Frame(seq as u64, f));
+        }
+        let r = Reply::error(400, "w", "bad", "no");
+        let back = ReplyMsg::decode(Some(&r.headers()), r.body.clone()).unwrap();
+        assert!(back.is_last());
+        assert_eq!(back, ReplyMsg::Whole(r));
+        assert_eq!(cancel_subject("01J"), "cancel.01J");
     }
 
     #[test]

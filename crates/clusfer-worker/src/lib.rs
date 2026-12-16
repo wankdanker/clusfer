@@ -11,7 +11,7 @@ pub mod process;
 pub mod pull;
 pub mod spec;
 
-pub use executor::{ExecError, Executor, HttpEngine};
+pub use executor::{Body, ExecError, Executor, HttpEngine, Response};
 pub use pull::{Instance, Outcome, PullOptions};
 
 /// Install the TLS crypto provider reqwest and async-nats use. Call once at start.

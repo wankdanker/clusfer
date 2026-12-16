@@ -101,8 +101,11 @@ pub fn render(
     }
     let mut out = table(&rows);
     out.push('\n');
-    let mut rows =
-        vec![["INSTANCE", "STATUS", "ENGINE", "ACCEL", "GPUS", "SLOTS", "HOST", "REGION"].map(String::from).to_vec()];
+    let mut rows = vec![
+        ["INSTANCE", "STATUS", "SOURCE", "ENGINE", "ACCEL", "GPUS", "SLOTS", "HOST", "REGION"]
+            .map(String::from)
+            .to_vec(),
+    ];
     for i in instances {
         let m = |k: &str| i.metadata.get(k).cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| "-".into());
         let gpus = match (i.metadata.get(meta::GPUS), i.metadata.get(meta::GPU_NAME)) {
@@ -112,6 +115,7 @@ pub fn render(
         rows.push(vec![
             m(meta::WORKER),
             i.status.as_str().into(),
+            m(meta::SOURCE),
             m(meta::ENGINE),
             m(meta::ACCEL),
             gpus,

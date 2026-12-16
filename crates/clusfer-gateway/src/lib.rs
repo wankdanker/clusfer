@@ -2,7 +2,9 @@
 //!
 //! Each request is checked (key, model, queue age), published as one job on
 //! `jobs.<model>`, and answered with the reply a worker sends to this
-//! gateway's reply subject. Bodies pass through untouched.
+//! gateway's reply subject: one message for a whole answer, or frames passed on
+//! to the client as they arrive when the engine streams (`"stream": true`).
+//! Bodies pass through untouched. A request whose client goes away is cancelled.
 //!
 //! Which models exist comes from the Lictor registry, where every worker registers each
 //! engine instance it runs: `/v1/models` lists the models with at least one healthy instance.
@@ -19,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use clusfer_proto::queue::{QueueInfo, queue_info};
 use clusfer_proto::registry::{self, ModelSummary};
-use clusfer_proto::{self as proto, Job, Reply};
+use clusfer_proto::{self as proto, Frame, Job, Reply, ReplyMsg, limits};
 use futures::StreamExt;
 use lictor_core::{Observer, RegistryConfig};
 use lictor_types::{DiscoveryQuery, ServiceInstance};
@@ -27,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 pub use metrics::Metrics;
 
@@ -125,10 +127,11 @@ pub enum GatewayError {
     Nats(String),
 }
 
-type Pending = Mutex<HashMap<String, oneshot::Sender<Reply>>>;
+type Pending = Mutex<HashMap<String, mpsc::UnboundedSender<ReplyMsg>>>;
 
 /// A running gateway. Build the HTTP routes with [`Gateway::router`].
 pub struct Gateway {
+    client: async_nats::Client,
     js: jetstream::Context,
     stream: Stream,
     cfg: Config,
@@ -157,7 +160,7 @@ impl Gateway {
         tokio::spawn(async move {
             while let Some(msg) = replies.next().await {
                 let Some(id) = proto::job_id_from_reply_subject(&msg.subject) else { continue };
-                let reply = match Reply::decode(msg.headers.as_ref(), msg.payload) {
+                let reply = match ReplyMsg::decode(msg.headers.as_ref(), msg.payload) {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::warn!(job = id, error = %e, "unreadable reply");
@@ -165,13 +168,18 @@ impl Gateway {
                     }
                 };
                 // A reply for a request that already gave up is dropped here.
-                if let Some(tx) = routes.lock().expect("pending").remove(id) {
-                    let _ = tx.send(reply);
+                let mut routes = routes.lock().expect("pending");
+                let gone = match routes.get(id) {
+                    Some(tx) => reply.is_last() | tx.send(reply).is_err(),
+                    None => false,
+                };
+                if gone {
+                    routes.remove(id);
                 }
             }
         });
         let observer: Arc<OnceLock<Observer>> = Arc::default();
-        let store: Arc<dyn lictor_store::Store> = Arc::new(lictor_store_nats::NatsStore::from_client(client));
+        let store: Arc<dyn lictor_store::Store> = Arc::new(lictor_store_nats::NatsStore::from_client(client.clone()));
         let rcfg = RegistryConfig { bucket_prefix: cfg.registry_buckets.clone(), ..Default::default() };
         let slot = observer.clone();
         let first = Observer::start(store.clone(), rcfg.clone()).await;
@@ -198,6 +206,7 @@ impl Gateway {
         }
         tracing::info!(gateway = %cfg.gateway_id, "gateway ready");
         Ok(Arc::new(Gateway {
+            client,
             js,
             stream,
             cfg,
@@ -259,27 +268,172 @@ impl Gateway {
 
 /// An error in OpenAI's shape.
 fn error(status: StatusCode, kind: &str, message: &str) -> Response {
-    let body = serde_json::json!({ "error": { "message": message, "type": kind, "code": status.as_u16() } });
+    // OpenAI's codes where one fits; `code` and `param` are strings or null, and both required.
+    let code = match status {
+        StatusCode::UNAUTHORIZED => Some("invalid_api_key"),
+        StatusCode::NOT_FOUND => Some("model_not_found"),
+        StatusCode::TOO_MANY_REQUESTS => Some("rate_limit_exceeded"),
+        _ => None,
+    };
+    let body = serde_json::json!({ "error": { "message": message, "type": kind, "param": null, "code": code } });
     (status, axum::Json(body)).into_response()
 }
 
 #[derive(serde::Deserialize)]
 struct RequestHead {
     model: Option<String>,
-    #[serde(default)]
-    stream: bool,
 }
 
-/// Removes a request's pending entry however the handler ends (including a dropped connection).
-struct PendingGuard {
-    pending: Arc<Pending>,
+/// One request from publishing to its last byte. However it ends, its pending entry goes;
+/// if no answer came (the client went away, or the gateway gave up) the job is cancelled:
+/// removed from the queue if no worker has it yet, stopped on the worker if one has.
+struct Request {
+    gw: Arc<Gateway>,
     id: String,
+    key_id: String,
+    model: String,
+    started: Instant,
+    /// The job's stream sequence, once queued.
+    seq: Option<u64>,
+    /// A whole reply or a stream's end arrived.
+    answered: bool,
+    /// Counted in the metrics.
+    recorded: bool,
 }
 
-impl Drop for PendingGuard {
-    fn drop(&mut self) {
-        self.pending.lock().expect("pending").remove(&self.id);
+impl Request {
+    /// Count the request and log its usage line.
+    fn record(&mut self, status: u16, usage: Option<(u64, u64)>, worker: &str, engine_ms: u64, streamed: bool) {
+        self.recorded = true;
+        self.gw.metrics.record(&self.key_id, &self.model, status, usage, self.started.elapsed());
+        tracing::info!(
+            target: "clusfer::usage",
+            job = %self.id, key = %self.key_id, model = %self.model, status, worker, streamed,
+            engine_ms, total_ms = self.started.elapsed().as_millis() as u64,
+            prompt_tokens = usage.map(|u| u.0).unwrap_or(0), completion_tokens = usage.map(|u| u.1).unwrap_or(0),
+            "request"
+        );
     }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.gw.pending.lock().expect("pending").remove(&self.id);
+        if !self.recorded {
+            // nginx's "client closed request".
+            self.record(499, None, "", 0, false);
+        }
+        if self.answered {
+            return;
+        }
+        let (gw, id, seq) = (self.gw.clone(), self.id.clone(), self.seq);
+        tokio::spawn(async move {
+            if let Some(seq) = seq {
+                let _ = gw.stream.delete_message(seq).await;
+            }
+            let _ = gw.client.publish(proto::cancel_subject(&id), Bytes::new()).await;
+            tracing::info!(job = %id, "cancelled: nobody is waiting for it");
+        });
+    }
+}
+
+fn reply_response(id: &str, reply: Reply) -> Response {
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut resp = (status, reply.body).into_response();
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&reply.content_type) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&reply.worker) {
+        h.insert("x-clusfer-worker", v);
+    }
+    h.insert("x-clusfer-engine-ms", HeaderValue::from(reply.engine_ms));
+    h.insert("x-clusfer-job-id", HeaderValue::from_str(id).expect("ulid is ascii"));
+    resp
+}
+
+/// An error event for a stream that broke off, in the shape OpenAI sends mid-stream.
+fn error_event(message: &str) -> Bytes {
+    let body =
+        serde_json::json!({ "error": { "message": message, "type": "server_error", "param": null, "code": null } });
+    Bytes::from(format!("data: {body}\n\n"))
+}
+
+/// What the response body stream needs between frames.
+struct Streaming {
+    rx: mpsc::UnboundedReceiver<ReplyMsg>,
+    req: Request,
+    next_seq: u64,
+    worker: String,
+    status: u16,
+    usage: metrics::SseUsage,
+    done: bool,
+}
+
+impl Streaming {
+    /// The next bytes for the client, or `None` once the stream is over.
+    async fn next(&mut self) -> Option<Bytes> {
+        if self.done {
+            return None;
+        }
+        loop {
+            let msg = match tokio::time::timeout(limits::STREAM_IDLE, self.rx.recv()).await {
+                Ok(Some(m)) => m,
+                Ok(None) => return self.fail("the reply stream closed"),
+                Err(_) => return self.fail("the worker went silent mid-stream"),
+            };
+            let ReplyMsg::Frame(seq, frame) = msg else {
+                return self.fail("a whole reply arrived mid-stream");
+            };
+            if seq != self.next_seq {
+                return self.fail(&format!("lost part of the stream (frame {seq}, expected {})", self.next_seq));
+            }
+            self.next_seq += 1;
+            match frame {
+                Frame::Data(b) => {
+                    self.usage.feed(&b);
+                    return Some(b);
+                }
+                Frame::Ping => continue,
+                Frame::Start { .. } => return self.fail("the stream started twice"),
+                Frame::End { error, engine_ms } => {
+                    self.done = true;
+                    self.req.answered = true;
+                    let (status, worker) = (if error.is_some() { 502 } else { self.status }, self.worker.clone());
+                    self.req.record(status, self.usage.get(), &worker, engine_ms, true);
+                    return error.map(|e| error_event(&format!("the stream broke off: {e}")));
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, message: &str) -> Option<Bytes> {
+        tracing::warn!(job = %self.req.id, worker = %self.worker, message, "stream failed");
+        self.done = true;
+        let worker = self.worker.clone();
+        self.req.record(502, self.usage.get(), &worker, 0, true);
+        Some(error_event(message))
+    }
+}
+
+fn stream_response(id: &str, status: u16, content_type: &str, worker: &str, state: Streaming) -> Response {
+    let body = futures::stream::unfold(state, |mut s| async move {
+        s.next().await.map(|b| (Ok::<_, std::convert::Infallible>(b), s))
+    });
+    let mut resp = Response::new(axum::body::Body::from_stream(body));
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    // Ask nginx-style proxies in front not to buffer the stream.
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    if let Ok(v) = HeaderValue::from_str(worker) {
+        h.insert("x-clusfer-worker", v);
+    }
+    h.insert("x-clusfer-job-id", HeaderValue::from_str(id).expect("ulid is ascii"));
+    resp
 }
 
 async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
@@ -294,9 +448,6 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
     let Some(model) = head.model else {
         return error(StatusCode::BAD_REQUEST, "invalid_request_error", "the body names no model");
     };
-    if head.stream {
-        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "\"stream\": true is not supported yet");
-    }
     if proto::validate_model(&model).is_err() {
         return error(StatusCode::NOT_FOUND, "invalid_request_error", &format!("unknown model '{model}'"));
     }
@@ -340,51 +491,64 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         key_id: key_id.clone(),
         body,
     };
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     gw.pending.lock().expect("pending").insert(id.clone(), tx);
-    let _guard = PendingGuard { pending: gw.pending.clone(), id: id.clone() };
+    let mut req = Request {
+        gw: gw.clone(),
+        id: id.clone(),
+        key_id,
+        model: model.clone(),
+        started,
+        seq: None,
+        answered: false,
+        recorded: false,
+    };
 
     let published = match gw.js.publish_with_headers(proto::job_subject(&model), job.headers(), job.body.clone()).await
     {
-        Ok(ack) => ack.await.map(|_| ()).map_err(|e| e.to_string()),
+        Ok(ack) => ack.await.map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
-    if let Err(e) = published {
-        tracing::warn!(job = %id, error = %e, "could not queue the job");
-        gw.metrics.record(&key_id, &model, 503, None, started.elapsed());
-        return error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "could not queue the request");
+    match published {
+        Ok(ack) => req.seq = Some(ack.sequence),
+        Err(e) => {
+            tracing::warn!(job = %id, error = %e, "could not queue the job");
+            req.record(503, None, "", 0, false);
+            return error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "could not queue the request");
+        }
     }
 
     // Wait a little past the deadline: a worker that dropped the job for lateness says so.
-    let reply = match tokio::time::timeout(gw.cfg.request_timeout + Duration::from_secs(2), rx).await {
-        Ok(Ok(r)) => r,
+    let first = match tokio::time::timeout(gw.cfg.request_timeout + Duration::from_secs(2), rx.recv()).await {
+        Ok(Some(m)) => m,
         _ => {
-            gw.metrics.record(&key_id, &model, 504, None, started.elapsed());
+            req.record(504, None, "", 0, false);
             return error(StatusCode::GATEWAY_TIMEOUT, "timeout", "no reply before the deadline");
         }
     };
-
-    let usage = metrics::usage(&reply.body);
-    gw.metrics.record(&key_id, &model, reply.status, usage, started.elapsed());
-    tracing::info!(
-        target: "clusfer::usage",
-        job = %id, key = %key_id, model = %model, status = reply.status, worker = %reply.worker,
-        engine_ms = reply.engine_ms, total_ms = started.elapsed().as_millis() as u64,
-        prompt_tokens = usage.map(|u| u.0).unwrap_or(0), completion_tokens = usage.map(|u| u.1).unwrap_or(0),
-        "request"
-    );
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut resp = (status, reply.body).into_response();
-    let h = resp.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&reply.content_type) {
-        h.insert(header::CONTENT_TYPE, v);
+    match first {
+        ReplyMsg::Whole(reply) => {
+            req.answered = true;
+            req.record(reply.status, metrics::usage(&reply.body), &reply.worker, reply.engine_ms, false);
+            reply_response(&id, reply)
+        }
+        ReplyMsg::Frame(0, Frame::Start { status, content_type, worker }) => {
+            let state = Streaming {
+                rx,
+                req,
+                next_seq: 1,
+                worker: worker.clone(),
+                status,
+                usage: metrics::SseUsage::default(),
+                done: false,
+            };
+            stream_response(&id, status, &content_type, &worker, state)
+        }
+        ReplyMsg::Frame(seq, _) => {
+            req.record(502, None, "", 0, true);
+            error(StatusCode::BAD_GATEWAY, "server_error", &format!("the reply began with frame {seq}, not its start"))
+        }
     }
-    if let Ok(v) = HeaderValue::from_str(&reply.worker) {
-        h.insert("x-clusfer-worker", v);
-    }
-    h.insert("x-clusfer-engine-ms", HeaderValue::from(reply.engine_ms));
-    h.insert("x-clusfer-job-id", HeaderValue::from_str(&id).expect("ulid is ascii"));
-    resp
 }
 
 /// A model as `/v1/models` shows it: OpenAI's fields, the context length under the names
@@ -403,6 +567,7 @@ fn model_object(m: &ModelSummary) -> serde_json::Value {
             "instances": m.instances,
             "healthy": m.healthy,
             "slots": m.slots,
+            "sources": m.sources,
             "engines": m.engines,
             "accels": m.accels,
             "regions": m.regions,
