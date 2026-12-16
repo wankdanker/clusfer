@@ -1,0 +1,47 @@
+//! Command-line interface, declared with CLYOPS. Every option's variable name is also its
+//! environment variable (`--nats-url` is `CLUSFER_NATS_URL`), and `--config` reads a file of
+//! `option = value` lines.
+
+use clyops::Cli;
+
+#[rustfmt::skip]
+pub fn build() -> Cli {
+    let mut cli = Cli::new();
+    cli.name("clusfer");
+    cli.description("clusfer: a self-assembling inference cluster on NATS.\nRun 'clusfer gateway' once and 'clusfer worker' on every machine (GPU or CPU) with capacity to lend.");
+    cli.epilog("Run 'clusfer <command> --help' for a command's options. Every option can also be set from its environment variable or from the --config file.");
+
+    cli.opt("CLUSFER_LOG_LEVEL", "log-level", "", "info", "Log level or tracing filter (e.g. debug, clusfer_worker=trace)").group("Global");
+    cli.opt("CLUSFER_LOG_FORMAT", "log-format", "", "text", "Log format").rule("choice:text,json").group("Global");
+    cli.opt("CLUSFER_CONFIG", "config", "c", "optional", "Config file (lines of option = value)").rule("file:readable").group("Global");
+    cli.config("config", "");
+    lictor_store_nats::cli::register(&mut cli, "CLUSFER");
+    cli.opt("CLUSFER_STREAM_REPLICAS", "stream-replicas", "", "1", "Replicas of the JOBS stream, if this process creates it (3 in a NATS cluster)").rule("int:1-5").group("NATS");
+
+    // -- worker ----------------------------------------------------------------
+    let w = cli.command("worker", "Serve models from this machine: start engines, register, pull jobs");
+    w.opt_array("CLUSFER_MODEL_ARG", "model", "m", "A model to serve: name[=source][,key=value...] (repeatable; or CLUSFER_MODEL, several separated by ';')").group("Worker");
+    w.opt("CLUSFER_DATA_DIR", "data-dir", "", "optional", "Where engines are installed (default: ~/.local/share/clusfer, /var/lib/clusfer as root)").rule("path").group("Worker");
+    w.opt("CLUSFER_HF_HOME", "hf-home", "", "optional", "Hugging Face cache for weights (default: <data-dir>/hf)").rule("path").group("Worker");
+    w.opt("CLUSFER_WORKER_NAME", "name", "", "optional", "Name of this worker in replies and the registry (default: host name)").group("Worker");
+    w.opt("CLUSFER_DRAIN_TIMEOUT", "drain-timeout", "", "300s", "How long shutdown waits for jobs in hand").group("Worker");
+
+    // -- gateway ---------------------------------------------------------------
+    let g = cli.command("gateway", "Serve the OpenAI-compatible HTTP API");
+    g.opt("CLUSFER_LISTEN", "listen", "l", "0.0.0.0:8080", "Address to listen on").group("Gateway");
+    g.opt("CLUSFER_API_KEY", "api-key", "", "optional", "Accept this one API key (key id 'default')").rule("secret").group("Gateway");
+    g.opt("CLUSFER_KEYS_FILE", "keys-file", "", "optional", "File of 'key_id = sha256' lines (see 'clusfer keys add')").rule("file:readable").group("Gateway");
+    g.opt("CLUSFER_INSECURE_NO_AUTH", "insecure-no-auth", "", "flag", "Accept requests without a key (development only)").group("Gateway");
+    g.opt("CLUSFER_REQUEST_TIMEOUT", "request-timeout", "", "300s", "Longest a request may queue and run").group("Gateway");
+    g.opt("CLUSFER_MAX_QUEUE_AGE", "max-queue-age", "", "120s", "Answer 429 once a model's oldest waiting job is older than this").group("Gateway");
+    g.opt("CLUSFER_MAX_BODY", "max-body", "", "4194304", "Largest request body in bytes").rule("int:1024-67108864").group("Gateway");
+    g.opt("CLUSFER_GATEWAY_ID", "gateway-id", "", "optional", "Unique id of this gateway instance (default: random)").group("Gateway");
+
+    // -- keys ------------------------------------------------------------------
+    let k = cli.command("keys", "Manage gateway API keys");
+    let add = k.command("add", "Make a new API key and print it with its keys-file line");
+    add.arg("CLUSFER_KEY_ID", "Key id, e.g. vidx-prod", "", "");
+
+    cli.command("version", "Print the version");
+    cli
+}

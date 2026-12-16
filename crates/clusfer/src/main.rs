@@ -1,0 +1,132 @@
+//! `clusfer`: worker and gateway in one binary.
+
+mod cli;
+mod gateway_cmd;
+mod worker_cmd;
+
+use clyops::Values;
+use std::process::ExitCode;
+use std::time::Duration;
+
+fn init_logging(level: &str, format: &str) {
+    use tracing_subscriber::EnvFilter;
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|f| EnvFilter::try_new(f).ok())
+        .or_else(|| EnvFilter::try_new(level).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    let color = std::io::IsTerminal::is_terminal(&std::io::stderr()) && std::env::var_os("NO_COLOR").is_none();
+    let builder = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(color);
+    if format == "json" {
+        builder.json().init();
+    } else {
+        builder.with_target(false).init();
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [a] if a == "--version" || a == "-V") {
+        println!("clusfer {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let mut cli = cli::build();
+    let values = cli.run_with(&args);
+    let path = cli.command_path();
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+
+    match path.as_slice() {
+        ["version"] => {
+            println!("clusfer {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        ["keys", "add"] => return keys_add(values.str("CLUSFER_KEY_ID")),
+        _ => {}
+    }
+
+    init_logging(values.str("CLUSFER_LOG_LEVEL"), values.str("CLUSFER_LOG_FORMAT"));
+    clusfer_worker::install_crypto();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: cannot start the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        match path.as_slice() {
+            ["worker"] => worker_cmd::run(&values).await,
+            ["gateway"] => gateway_cmd::run(&values).await,
+            _ => Err(format!("unknown command '{}'; see clusfer --help", path.join(" "))),
+        }
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn keys_add(id: &str) -> ExitCode {
+    use rand::RngExt;
+    let mut bytes = [0u8; 24];
+    rand::rng().fill(&mut bytes);
+    let key = format!("clusfer-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    println!("key:  {key}");
+    println!("line: {id} = {}", clusfer_gateway::hash_key(&key));
+    println!("Add the line to the gateway's keys file; give the key to the consumer. It is not stored anywhere.");
+    ExitCode::SUCCESS
+}
+
+/// Connect to NATS with the shared options.
+pub async fn connect(v: &Values, role: &str) -> Result<async_nats::Client, String> {
+    let mut options = lictor_store_nats::cli::options(v, "CLUSFER", Some(format!("clusfer {role} {}", hostname())));
+    options.retry_on_initial_connect = role == "worker";
+    let store = lictor_store_nats::NatsStore::connect(&options)
+        .await
+        .map_err(|e| format!("connecting to NATS ({}): {e}", options.servers.join(",")))?;
+    Ok(store.client().clone())
+}
+
+pub fn hostname() -> String {
+    gethostname::gethostname().to_string_lossy().trim().to_string()
+}
+
+/// `300s`, `5m`, `1h`, `250ms`, or plain seconds.
+pub fn duration(v: &Values, var: &str) -> Result<Duration, String> {
+    let s = v.str(var).trim();
+    let (num, mult_ms) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1000)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else {
+        (s, 1000)
+    };
+    num.trim()
+        .parse::<u64>()
+        .map(|n| Duration::from_millis(n * mult_ms))
+        .map_err(|_| format!("{var}: bad duration '{s}'"))
+}
+
+/// Resolves on SIGINT or SIGTERM.
+pub async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
+}

@@ -1,0 +1,42 @@
+//! `clusfer gateway`.
+
+use clusfer_gateway::{Auth, Config, Gateway};
+use clyops::Values;
+
+pub async fn run(v: &Values) -> Result<(), String> {
+    let auth = if !v.str("CLUSFER_KEYS_FILE").is_empty() {
+        let path = v.str("CLUSFER_KEYS_FILE");
+        let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
+        Auth::from_keys_file(&text).map_err(|e| format!("{path}: {e}"))?
+    } else if !v.str("CLUSFER_API_KEY").is_empty() {
+        Auth::single(v.str("CLUSFER_API_KEY"))
+    } else if v.bool("CLUSFER_INSECURE_NO_AUTH") {
+        tracing::warn!("accepting requests without an API key (--insecure-no-auth)");
+        Auth::Open
+    } else {
+        return Err("set --api-key, --keys-file, or --insecure-no-auth for development".into());
+    };
+    let id = match v.str("CLUSFER_GATEWAY_ID") {
+        "" => format!("gw-{}", ulid::Ulid::new().to_string().to_lowercase()),
+        s => s.to_string(),
+    };
+    clusfer_proto::validate_model(&id).map_err(|_| format!("--gateway-id '{id}': use letters, digits, '-' or '_'"))?;
+    if id.contains('.') {
+        return Err(format!("--gateway-id '{id}' must not contain '.'"));
+    }
+    let mut cfg = Config::new(id, auth);
+    cfg.request_timeout = crate::duration(v, "CLUSFER_REQUEST_TIMEOUT")?;
+    cfg.max_queue_age = crate::duration(v, "CLUSFER_MAX_QUEUE_AGE")?;
+    cfg.max_body = v.int("CLUSFER_MAX_BODY") as usize;
+    cfg.stream_replicas = v.int("CLUSFER_STREAM_REPLICAS") as usize;
+
+    let client = crate::connect(v, "gateway").await?;
+    let gw = Gateway::start(client, cfg).await.map_err(|e| e.to_string())?;
+    let listen = v.str("CLUSFER_LISTEN");
+    let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("listening on {listen}: {e}"))?;
+    tracing::info!(%listen, "serving the OpenAI API");
+    axum::serve(listener, gw.router())
+        .with_graceful_shutdown(crate::shutdown_signal())
+        .await
+        .map_err(|e| format!("HTTP server: {e}"))
+}

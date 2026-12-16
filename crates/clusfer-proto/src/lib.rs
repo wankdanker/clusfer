@@ -1,0 +1,358 @@
+//! The clusfer wire protocol.
+//!
+//! A request becomes one JetStream message on `jobs.<model>`; the worker that
+//! runs it answers with one core-NATS message on the job's reply subject. The
+//! HTTP body passes through untouched in both directions; everything else
+//! rides in headers. Every subject, header and stream setting is defined here
+//! and nowhere else.
+
+use async_nats::HeaderMap;
+use async_nats::jetstream::{consumer, stream};
+use bytes::Bytes;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The work-queue stream that holds every queued job.
+pub const STREAM: &str = "JOBS";
+/// Subject prefix of jobs: `jobs.<model token>`.
+pub const JOBS_PREFIX: &str = "jobs";
+/// Subject prefix of replies: `replies.<gateway id>.<job id>`.
+pub const REPLIES_PREFIX: &str = "replies";
+/// Object store for bodies too large to go inline (not yet used by the MVP).
+pub const BODIES_BUCKET: &str = "bodies";
+
+/// Job and reply header names.
+pub mod header {
+    /// Unique per request (a ULID); also sent as `Nats-Msg-Id` for de-duplication.
+    pub const JOB_ID: &str = "Clusfer-Job-Id";
+    /// The subject the worker sends the reply to.
+    pub const REPLY_TO: &str = "Clusfer-Reply-To";
+    /// The engine path to call, e.g. `/v1/chat/completions`.
+    pub const PATH: &str = "Clusfer-Path";
+    /// Unix milliseconds after which the job is not worth running.
+    pub const DEADLINE: &str = "Clusfer-Deadline";
+    /// The consumer's key id, for logs.
+    pub const KEY_ID: &str = "Clusfer-Key-Id";
+    /// The engine's HTTP status, on replies.
+    pub const STATUS: &str = "Clusfer-Status";
+    /// The worker instance that ran the job, on replies.
+    pub const WORKER: &str = "Clusfer-Worker";
+    /// Milliseconds spent in the engine, on replies.
+    pub const ENGINE_MS: &str = "Clusfer-Engine-Ms";
+    /// Passed through in both directions.
+    pub const CONTENT_TYPE: &str = "Content-Type";
+    /// JetStream's de-duplication header.
+    pub const NATS_MSG_ID: &str = "Nats-Msg-Id";
+}
+
+/// Delivery and retry settings shared by the gateway and the workers.
+pub mod limits {
+    use std::time::Duration;
+    /// A job whose worker went silent this long is delivered again.
+    pub const ACK_WAIT: Duration = Duration::from_secs(60);
+    /// How often a worker tells JetStream it is still working on a job (at most).
+    pub const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+
+    /// The progress interval for an ack wait: a quarter of it, at most [`PROGRESS_EVERY`].
+    pub fn progress_every(ack_wait: Duration) -> Duration {
+        (ack_wait / 4).min(PROGRESS_EVERY).max(Duration::from_millis(100))
+    }
+    /// Deliveries before a job fails for good.
+    pub const MAX_DELIVER: i64 = 3;
+    /// Delay before a job that failed with a 5xx is offered again.
+    pub const RETRY_DELAY: Duration = Duration::from_secs(5);
+    /// A gateway that publishes twice within this window queues once.
+    pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
+    /// Jobs nobody picked up in this long are dropped by the stream.
+    pub const MAX_AGE: Duration = Duration::from_secs(600);
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ProtoError {
+    #[error("invalid model name '{0}': use 1-128 letters, digits, '-', '_' or '.'")]
+    InvalidModel(String),
+    #[error("missing header {0}")]
+    MissingHeader(&'static str),
+    #[error("invalid header {0}: {1}")]
+    InvalidHeader(&'static str, String),
+}
+
+/// Check a public model name. Names become subject tokens and consumer names.
+pub fn validate_model(model: &str) -> Result<(), ProtoError> {
+    let ok = !model.is_empty()
+        && model.len() <= 128
+        && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok { Ok(()) } else { Err(ProtoError::InvalidModel(model.to_string())) }
+}
+
+/// A model name as one subject token: `.` (a token separator in NATS) becomes `~`.
+pub fn model_token(model: &str) -> String {
+    model.replace('.', "~")
+}
+
+/// The subject jobs for `model` are published on.
+pub fn job_subject(model: &str) -> String {
+    format!("{JOBS_PREFIX}.{}", model_token(model))
+}
+
+/// The durable pull consumer every worker serving `model` shares.
+pub fn consumer_name(model: &str) -> String {
+    format!("w-{}", model_token(model))
+}
+
+/// The subject a gateway listens on for all its replies.
+pub fn reply_wildcard(gateway_id: &str) -> String {
+    format!("{REPLIES_PREFIX}.{gateway_id}.>")
+}
+
+/// The reply subject of one job.
+pub fn reply_subject(gateway_id: &str, job_id: &str) -> String {
+    format!("{REPLIES_PREFIX}.{gateway_id}.{job_id}")
+}
+
+/// The job id at the end of a reply subject.
+pub fn job_id_from_reply_subject(subject: &str) -> Option<&str> {
+    subject.rsplit('.').next().filter(|s| !s.is_empty())
+}
+
+/// The `JOBS` stream: a replicated work queue, a job deleted once acknowledged.
+pub fn stream_config(replicas: usize) -> stream::Config {
+    stream::Config {
+        name: STREAM.to_string(),
+        subjects: vec![format!("{JOBS_PREFIX}.>")],
+        retention: stream::RetentionPolicy::WorkQueue,
+        storage: stream::StorageType::File,
+        num_replicas: replicas.max(1),
+        duplicate_window: limits::DUPLICATE_WINDOW,
+        max_age: limits::MAX_AGE,
+        ..Default::default()
+    }
+}
+
+/// The shared pull consumer for one model. `ack_wait` is normally [`limits::ACK_WAIT`]; the
+/// first worker to create the consumer sets it for everyone.
+pub fn consumer_config(model: &str, ack_wait: Duration) -> consumer::pull::Config {
+    consumer::pull::Config {
+        durable_name: Some(consumer_name(model)),
+        filter_subject: job_subject(model),
+        ack_policy: consumer::AckPolicy::Explicit,
+        ack_wait,
+        max_deliver: limits::MAX_DELIVER,
+        // Each worker limits itself to its own slots; this only caps the fleet.
+        max_ack_pending: 100_000,
+        ..Default::default()
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// One queued request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub id: String,
+    pub path: String,
+    pub reply_to: String,
+    pub deadline_ms: u64,
+    pub content_type: String,
+    pub key_id: String,
+    pub body: Bytes,
+}
+
+impl Job {
+    /// Headers for publishing this job (the body goes as the payload).
+    pub fn headers(&self) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::NATS_MSG_ID, self.id.as_str());
+        h.insert(header::JOB_ID, self.id.as_str());
+        h.insert(header::REPLY_TO, self.reply_to.as_str());
+        h.insert(header::PATH, self.path.as_str());
+        h.insert(header::DEADLINE, self.deadline_ms.to_string().as_str());
+        h.insert(header::CONTENT_TYPE, self.content_type.as_str());
+        if !self.key_id.is_empty() {
+            h.insert(header::KEY_ID, self.key_id.as_str());
+        }
+        h
+    }
+
+    /// Read a job back from a message's headers and payload.
+    pub fn decode(headers: Option<&HeaderMap>, body: Bytes) -> Result<Job, ProtoError> {
+        let empty = HeaderMap::new();
+        let h = headers.unwrap_or(&empty);
+        let deadline = required(h, header::DEADLINE)?;
+        let path = required(h, header::PATH)?;
+        if !path.starts_with('/') {
+            return Err(ProtoError::InvalidHeader(header::PATH, path));
+        }
+        Ok(Job {
+            id: required(h, header::JOB_ID)?,
+            reply_to: required(h, header::REPLY_TO)?,
+            deadline_ms: deadline.parse().map_err(|_| ProtoError::InvalidHeader(header::DEADLINE, deadline))?,
+            path,
+            content_type: optional(h, header::CONTENT_TYPE).unwrap_or_else(|| "application/json".into()),
+            key_id: optional(h, header::KEY_ID).unwrap_or_default(),
+            body,
+        })
+    }
+
+    /// Time left before the deadline, or `None` once it has passed.
+    pub fn remaining(&self) -> Option<Duration> {
+        let now = now_ms();
+        (self.deadline_ms > now).then(|| Duration::from_millis(self.deadline_ms - now))
+    }
+}
+
+/// The answer to one job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: String,
+    pub worker: String,
+    pub engine_ms: u64,
+    pub body: Bytes,
+}
+
+impl Reply {
+    /// A JSON error reply in the OpenAI error shape, made by clusfer rather than the engine.
+    pub fn error(status: u16, worker: &str, kind: &str, message: &str) -> Reply {
+        let body = format!(r#"{{"error":{{"message":{},"type":"{kind}","code":{status}}}}}"#, json_string(message));
+        Reply {
+            status,
+            content_type: "application/json".into(),
+            worker: worker.into(),
+            engine_ms: 0,
+            body: Bytes::from(body),
+        }
+    }
+
+    pub fn headers(&self) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::STATUS, self.status.to_string().as_str());
+        h.insert(header::CONTENT_TYPE, self.content_type.as_str());
+        h.insert(header::WORKER, self.worker.as_str());
+        h.insert(header::ENGINE_MS, self.engine_ms.to_string().as_str());
+        h
+    }
+
+    pub fn decode(headers: Option<&HeaderMap>, body: Bytes) -> Result<Reply, ProtoError> {
+        let empty = HeaderMap::new();
+        let h = headers.unwrap_or(&empty);
+        let status = required(h, header::STATUS)?;
+        Ok(Reply {
+            status: status.parse().map_err(|_| ProtoError::InvalidHeader(header::STATUS, status))?,
+            content_type: optional(h, header::CONTENT_TYPE).unwrap_or_else(|| "application/json".into()),
+            worker: optional(h, header::WORKER).unwrap_or_default(),
+            engine_ms: optional(h, header::ENGINE_MS).and_then(|s| s.parse().ok()).unwrap_or(0),
+            body,
+        })
+    }
+}
+
+fn optional(h: &HeaderMap, name: &str) -> Option<String> {
+    h.get(name).map(|v| v.as_str().to_string()).filter(|s| !s.is_empty())
+}
+
+fn required(h: &HeaderMap, name: &'static str) -> Result<String, ProtoError> {
+    optional(h, name).ok_or(ProtoError::MissingHeader(name))
+}
+
+/// A JSON string literal (quotes and escapes) without pulling in serde here.
+pub fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_names() {
+        assert!(validate_model("qwen4-35b-a3b").is_ok());
+        assert!(validate_model("qwen3.5_small").is_ok());
+        assert!(validate_model("").is_err());
+        assert!(validate_model("a b").is_err());
+        assert!(validate_model("a*").is_err());
+        assert!(validate_model("a>").is_err());
+        assert!(validate_model(&"x".repeat(129)).is_err());
+        assert_eq!(job_subject("qwen3.5"), "jobs.qwen3~5");
+        assert_eq!(consumer_name("qwen3.5"), "w-qwen3~5");
+    }
+
+    #[test]
+    fn job_round_trip() {
+        let job = Job {
+            id: "01JF0000000000000000000000".into(),
+            path: "/v1/chat/completions".into(),
+            reply_to: reply_subject("gw-a", "01JF0000000000000000000000"),
+            deadline_ms: 1_800_000_000_000,
+            content_type: "application/json".into(),
+            key_id: "vidx".into(),
+            body: Bytes::from_static(b"{}"),
+        };
+        let back = Job::decode(Some(&job.headers()), job.body.clone()).unwrap();
+        assert_eq!(back, job);
+        assert_eq!(job_id_from_reply_subject(&job.reply_to), Some(job.id.as_str()));
+    }
+
+    #[test]
+    fn job_rejects_bad_headers() {
+        assert_eq!(Job::decode(None, Bytes::new()), Err(ProtoError::MissingHeader(header::DEADLINE)));
+        let mut h = Job {
+            id: "x".into(),
+            path: "v1/x".into(),
+            reply_to: "r".into(),
+            deadline_ms: 1,
+            content_type: String::new(),
+            key_id: String::new(),
+            body: Bytes::new(),
+        }
+        .headers();
+        assert!(matches!(Job::decode(Some(&h), Bytes::new()), Err(ProtoError::InvalidHeader(header::PATH, _))));
+        h.insert(header::PATH, "/v1/x");
+        h.insert(header::DEADLINE, "soon");
+        assert!(matches!(Job::decode(Some(&h), Bytes::new()), Err(ProtoError::InvalidHeader(header::DEADLINE, _))));
+    }
+
+    #[test]
+    fn reply_round_trip_and_errors() {
+        let r = Reply::error(502, "w1", "upstream_error", "engine said \"no\"\n");
+        let back = Reply::decode(Some(&r.headers()), r.body.clone()).unwrap();
+        assert_eq!(back, r);
+        let v = std::str::from_utf8(&r.body).unwrap();
+        assert_eq!(v, r#"{"error":{"message":"engine said \"no\"\n","type":"upstream_error","code":502}}"#);
+    }
+
+    #[test]
+    fn remaining_time() {
+        let mut job = Job::decode(
+            Some(&{
+                let mut h = HeaderMap::new();
+                h.insert(header::JOB_ID, "j");
+                h.insert(header::REPLY_TO, "r");
+                h.insert(header::PATH, "/p");
+                h.insert(header::DEADLINE, "1");
+                h
+            }),
+            Bytes::new(),
+        )
+        .unwrap();
+        assert!(job.remaining().is_none());
+        job.deadline_ms = now_ms() + 60_000;
+        assert!(job.remaining().unwrap() > Duration::from_secs(50));
+    }
+}

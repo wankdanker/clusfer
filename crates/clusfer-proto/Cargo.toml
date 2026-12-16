@@ -1,0 +1,13 @@
+[package]
+name = "clusfer-proto"
+description = "clusfer wire protocol: subjects, headers, jobs, replies, stream and consumer settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-nats.workspace = true
+bytes.workspace = true
+thiserror.workspace = true

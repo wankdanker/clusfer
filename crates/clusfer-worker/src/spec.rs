@@ -1,0 +1,118 @@
+//! `--model` specs: `name[=source][,key=value...]`.
+//!
+//! `qwen=Qwen/Qwen4-35B-A3B-FP8,slots=48` serves the Hugging Face repo as
+//! `qwen`; `tiny,engine=external,url=http://127.0.0.1:8080,slots=4` serves a
+//! server someone else runs. A value with commas goes in double quotes:
+//! `args="--max-num-seqs 64 --enforce-eager"`.
+
+use std::collections::BTreeMap;
+
+/// Keys a spec may carry.
+pub const KEYS: &[&str] = &["engine", "url", "health", "slots", "gpus", "tp", "replicas", "mem", "max-len", "args"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSpec {
+    /// Public model name (the queue it serves).
+    pub name: String,
+    /// What to load: a Hugging Face repo (`org/name`, `org/name:quant` for GGUF) or a local path.
+    pub source: Option<String>,
+    pub options: BTreeMap<String, String>,
+}
+
+impl ModelSpec {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.options.get(key).map(String::as_str)
+    }
+
+    /// A positive integer option.
+    pub fn count(&self, key: &str) -> Result<Option<usize>, String> {
+        self.get(key)
+            .map(|v| match v.parse::<usize>() {
+                Ok(n) if n > 0 => Ok(n),
+                _ => Err(format!("model '{}': {key} must be a positive integer, not '{v}'", self.name)),
+            })
+            .transpose()
+    }
+}
+
+/// Parse one spec.
+pub fn parse(spec: &str) -> Result<ModelSpec, String> {
+    let parts = split(spec)?;
+    let mut parts = parts.into_iter();
+    let head = parts.next().unwrap_or_default();
+    let (name, source) = match head.split_once('=') {
+        Some((n, s)) => (n.trim().to_string(), Some(s.trim().to_string()).filter(|s| !s.is_empty())),
+        None => (head.trim().to_string(), None),
+    };
+    clusfer_proto::validate_model(&name).map_err(|e| format!("--model '{spec}': {e}"))?;
+    let mut options = BTreeMap::new();
+    for part in parts {
+        let (k, v) =
+            part.split_once('=').ok_or_else(|| format!("--model '{spec}': expected key=value, got '{part}'"))?;
+        let k = k.trim();
+        if !KEYS.contains(&k) {
+            return Err(format!("--model '{spec}': unknown key '{k}' (known: {})", KEYS.join(", ")));
+        }
+        if options.insert(k.to_string(), v.trim().to_string()).is_some() {
+            return Err(format!("--model '{spec}': '{k}' given twice"));
+        }
+    }
+    Ok(ModelSpec { name, source, options })
+}
+
+/// Split on commas outside double quotes, removing the quotes.
+fn split(s: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(String::new()),
+            c => out.last_mut().expect("non-empty").push(c),
+        }
+    }
+    if quoted {
+        return Err(format!("--model '{s}': unclosed quote"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_and_source() {
+        let s = parse("qwen=Qwen/Qwen4-35B-A3B-FP8,slots=48").unwrap();
+        assert_eq!(s.name, "qwen");
+        assert_eq!(s.source.as_deref(), Some("Qwen/Qwen4-35B-A3B-FP8"));
+        assert_eq!(s.count("slots").unwrap(), Some(48));
+        let s = parse("tiny=Qwen/Qwen3-0.6B-GGUF:Q8_0").unwrap();
+        assert_eq!(s.source.as_deref(), Some("Qwen/Qwen3-0.6B-GGUF:Q8_0"));
+    }
+
+    #[test]
+    fn external_without_source() {
+        let s = parse("tiny,engine=external,url=http://127.0.0.1:8080,slots=4").unwrap();
+        assert_eq!(s.source, None);
+        assert_eq!(s.get("engine"), Some("external"));
+        assert_eq!(s.get("url"), Some("http://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn quoted_values() {
+        let s = parse(r#"q=r,args="--a 1,--b 2",mem=0.5"#).unwrap();
+        assert_eq!(s.get("args"), Some("--a 1,--b 2"));
+        assert_eq!(s.get("mem"), Some("0.5"));
+    }
+
+    #[test]
+    fn errors() {
+        assert!(parse("bad name=x").is_err());
+        assert!(parse("q=r,colour=blue").is_err());
+        assert!(parse("q=r,slots").is_err());
+        assert!(parse("q=r,slots=1,slots=2").is_err());
+        assert!(parse(r#"q=r,args="open"#).is_err());
+        assert!(parse("q=r,slots=0").unwrap().count("slots").is_err());
+    }
+}

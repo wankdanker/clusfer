@@ -1,0 +1,23 @@
+[package]
+name = "clusfer-worker"
+description = "clusfer worker: runs engines, registers them with Lictor, and pulls jobs from NATS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clusfer-proto.workspace = true
+async-nats.workspace = true
+bytes.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

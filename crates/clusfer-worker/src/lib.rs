@@ -1,0 +1,16 @@
+//! The clusfer worker: engines on localhost, a pull loop per engine instance.
+
+pub mod executor;
+pub mod health;
+pub mod pull;
+pub mod spec;
+
+pub use executor::{ExecError, Executor, HttpEngine};
+pub use pull::{Instance, Outcome, PullOptions};
+
+/// Install the TLS crypto provider reqwest and async-nats use. Call once at start.
+// rustls marks the ring provider deprecated (no post-quantum key exchange); Lictor uses it too.
+#[allow(deprecated)]
+pub fn install_crypto() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
