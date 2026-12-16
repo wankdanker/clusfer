@@ -2,6 +2,7 @@
 
 mod cli;
 mod gateway_cmd;
+mod status_cmd;
 mod worker_cmd;
 
 use clyops::Values;
@@ -44,7 +45,12 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    init_logging(values.str("CLUSFER_LOG_LEVEL"), values.str("CLUSFER_LOG_FORMAT"));
+    // `status` prints for people: only warnings unless a level was asked for.
+    let level = match (path.as_slice(), values.str("CLUSFER_LOG_LEVEL")) {
+        (["status"], "info") => "warn",
+        (_, l) => l,
+    };
+    init_logging(level, values.str("CLUSFER_LOG_FORMAT"));
     clusfer_worker::install_crypto();
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -57,6 +63,7 @@ fn main() -> ExitCode {
         match path.as_slice() {
             ["worker"] => worker_cmd::run(&values).await,
             ["gateway"] => gateway_cmd::run(&values).await,
+            ["status"] => status_cmd::run(&values).await,
             _ => Err(format!("unknown command '{}'; see clusfer --help", path.join(" "))),
         }
     });
@@ -92,6 +99,19 @@ pub async fn connect(v: &Values, role: &str) -> Result<async_nats::Client, Strin
 
 pub fn hostname() -> String {
     gethostname::gethostname().to_string_lossy().trim().to_string()
+}
+
+/// The registry settings shared by every command.
+pub fn registry_settings(v: &Values) -> clusfer_worker::announce::RegistrySettings {
+    clusfer_worker::announce::RegistrySettings {
+        namespace: v.str("CLUSFER_REGISTRY_NAMESPACE").to_string(),
+        region: match v.str("CLUSFER_REGION") {
+            "" => "dc1".to_string(),
+            r => r.to_string(),
+        },
+        bucket_prefix: v.str("CLUSFER_REGISTRY_BUCKETS").to_string(),
+        replicas: v.int("CLUSFER_STREAM_REPLICAS") as usize,
+    }
 }
 
 /// `300s`, `5m`, `1h`, `250ms`, or plain seconds.

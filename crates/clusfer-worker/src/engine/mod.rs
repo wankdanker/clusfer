@@ -7,6 +7,7 @@
 pub mod llamacpp;
 pub mod vllm;
 
+use crate::announce::InstanceInfo;
 use crate::hw::{Accel, Hardware};
 use crate::spec::ModelSpec;
 use crate::{HttpEngine, Instance, health, process};
@@ -251,16 +252,24 @@ impl Settings {
 pub struct Programs {
     pub llama_server: Option<PathBuf>,
     pub vllm: Option<PathBuf>,
+    /// The pinned release, when the worker installed it (unknown for one found on PATH).
+    pub llama_version: Option<String>,
+    pub vllm_version: Option<String>,
 }
 
 /// Find or install every engine the plans use.
 pub async fn install(plans: &[Plan], hw: &Hardware, settings: &Settings) -> Result<Programs, String> {
     let mut programs = Programs::default();
+    let managed = |p: &PathBuf| p.starts_with(settings.engines_dir());
     if plans.iter().any(|p| p.kind == Kind::LlamaCpp) {
-        programs.llama_server = Some(llamacpp::ensure(hw, settings).await?);
+        let bin = llamacpp::ensure(hw, settings).await?;
+        programs.llama_version = managed(&bin).then(|| llamacpp::BUILD.to_string());
+        programs.llama_server = Some(bin);
     }
     if plans.iter().any(|p| p.kind == Kind::Vllm) {
-        programs.vllm = Some(vllm::ensure(hw, settings).await?);
+        let bin = vllm::ensure(hw, settings).await?;
+        programs.vllm_version = managed(&bin).then(|| vllm::VERSION.to_string());
+        programs.vllm = Some(bin);
     }
     Ok(programs)
 }
@@ -268,6 +277,8 @@ pub async fn install(plans: &[Plan], hw: &Hardware, settings: &Settings) -> Resu
 /// Engines started by [`start`].
 pub struct Started {
     pub instances: Vec<Instance>,
+    /// What to register for each instance, in the same order.
+    pub infos: Vec<InstanceInfo>,
     /// Supervisor tasks; they end once the engine-stop token is cancelled and the engines exit.
     pub supervisors: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -285,19 +296,23 @@ pub fn start(
     stop_engines: &CancellationToken,
     stop_health: &CancellationToken,
 ) -> Result<Started, String> {
-    let mut started = Started { instances: Vec::new(), supervisors: Vec::new() };
+    let mut started = Started { instances: Vec::new(), infos: Vec::new(), supervisors: Vec::new() };
     for p in plans {
         let s = &specs[p.spec];
         let worker = format!("{}/{}", settings.worker_name, p.label());
-        let (base, healthy) = match p.kind {
+        let (base, health_url, healthy) = match p.kind {
             Kind::External => {
                 let url = s.get("url").unwrap_or_default().trim_end_matches('/').to_string();
-                let healthy = match s.get("health") {
-                    Some("none") => health::always(),
-                    Some(h) => health::poll(h.to_string(), HEALTH_EVERY, stop_health.clone()),
-                    None => health::poll(format!("{url}/health"), HEALTH_EVERY, stop_health.clone()),
+                let health_url = match s.get("health") {
+                    Some("none") => None,
+                    Some(h) => Some(h.to_string()),
+                    None => Some(format!("{url}/health")),
                 };
-                (url, healthy)
+                let healthy = match &health_url {
+                    None => health::always(),
+                    Some(h) => health::poll(h.clone(), HEALTH_EVERY, stop_health.clone()),
+                };
+                (url, health_url, healthy)
             }
             kind => {
                 let port = process::free_port().map_err(|e| format!("no free port for {}: {e}", p.label()))?;
@@ -316,10 +331,37 @@ pub fn start(
                 };
                 started.supervisors.push(tokio::spawn(process::supervise(spec, stop_engines.clone())));
                 let base = format!("http://127.0.0.1:{port}");
-                let healthy = health::poll(format!("{base}/health"), HEALTH_EVERY, stop_health.clone());
-                (base, healthy)
+                let health_url = format!("{base}/health");
+                let healthy = health::poll(health_url.clone(), HEALTH_EVERY, stop_health.clone());
+                (base, Some(health_url), healthy)
             }
         };
+        let context_length = match p.kind {
+            // llama.cpp's per-slot context is what the worker sets.
+            Kind::LlamaCpp => Some(s.count("max-len")?.unwrap_or(llamacpp::DEFAULT_MAX_LEN) as u64),
+            _ => s.count("max-len")?.map(|n| n as u64),
+        };
+        started.infos.push(InstanceInfo {
+            model: p.model.clone(),
+            n: p.n,
+            engine: p.kind.to_string(),
+            engine_version: match p.kind {
+                Kind::LlamaCpp => programs.llama_version.clone(),
+                Kind::Vllm => programs.vllm_version.clone(),
+                Kind::External => None,
+            },
+            source: s.source.clone().or_else(|| s.get("url").map(str::to_string)),
+            accel: hw.accel,
+            gpus: hw.gpus.iter().filter(|g| p.gpus.contains(&g.index)).cloned().collect(),
+            mem: p.mem,
+            slots: p.slots,
+            context_length,
+            endpoints: None,
+            features: None,
+            base_url: base.clone(),
+            health_url,
+            worker: worker.clone(),
+        });
         tracing::info!(instance = %p.label(), engine = %p.kind, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %base, "instance planned");
         started.instances.push(Instance {
             model: p.model.clone(),

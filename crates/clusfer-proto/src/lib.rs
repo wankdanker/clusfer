@@ -11,6 +11,9 @@ use async_nats::jetstream::{consumer, stream};
 use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod queue;
+pub mod registry;
+
 /// The work-queue stream that holds every queued job.
 pub const STREAM: &str = "JOBS";
 /// Subject prefix of jobs: `jobs.<model token>`.

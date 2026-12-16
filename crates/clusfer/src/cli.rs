@@ -16,7 +16,9 @@ pub fn build() -> Cli {
     cli.opt("CLUSFER_CONFIG", "config", "c", "optional", "Config file (lines of option = value)").rule("file:readable").group("Global");
     cli.config("config", "");
     lictor_store_nats::cli::register(&mut cli, "CLUSFER");
-    cli.opt("CLUSFER_STREAM_REPLICAS", "stream-replicas", "", "1", "Replicas of the JOBS stream, if this process creates it (3 in a NATS cluster)").rule("int:1-5").group("NATS");
+    cli.opt("CLUSFER_STREAM_REPLICAS", "stream-replicas", "", "1", "Replicas of the JOBS stream and the registry buckets, if this process creates them (3 in a NATS cluster)").rule("int:1-5").group("NATS");
+    cli.opt("CLUSFER_REGISTRY_NAMESPACE", "registry-namespace", "", "clusfer", "Lictor namespace workers register in; one per cluster sharing a NATS").group("Registry");
+    cli.opt("CLUSFER_REGISTRY_BUCKETS", "registry-buckets", "", "LICTOR", "Lictor bucket prefix (LICTOR shares the registry with a Lictor deployment)").group("Registry");
 
     // -- worker ----------------------------------------------------------------
     let w = cli.command("worker", "Serve models from this machine: start engines, register, pull jobs");
@@ -25,6 +27,7 @@ pub fn build() -> Cli {
     w.opt("CLUSFER_HF_HOME", "hf-home", "", "optional", "Hugging Face cache for weights (default: <data-dir>/hf)").rule("path").group("Worker");
     w.opt("CLUSFER_WORKER_NAME", "name", "", "optional", "Name of this worker in replies and the registry (default: host name)").group("Worker");
     w.opt("CLUSFER_DRAIN_TIMEOUT", "drain-timeout", "", "300s", "How long shutdown waits for jobs in hand").group("Worker");
+    w.opt("CLUSFER_REGION", "region", "", "dc1", "Where this worker runs, shown in the registry and status (e.g. gcp-us-east1, runpod, home)").group("Worker");
     w.opt("CLUSFER_ACCEL", "accel", "", "auto", "Accelerator to use: auto detects NVIDIA, AMD and Apple GPUs; cpu ignores GPUs").rule("choice:auto,cuda,rocm,metal,cpu").group("Engines");
     w.opt("CLUSFER_LLAMA_SERVER", "llama-server", "", "optional", "llama-server to run (default: from PATH, else installs llama.cpp)").rule("path").group("Engines");
     w.opt("CLUSFER_VLLM", "vllm", "", "optional", "vllm to run (default: from PATH, else installs vLLM; NVIDIA on Linux)").rule("path").group("Engines");
@@ -45,6 +48,10 @@ pub fn build() -> Cli {
     let k = cli.command("keys", "Manage gateway API keys");
     let add = k.command("add", "Make a new API key and print it with its keys-file line");
     add.arg("CLUSFER_KEY_ID", "Key id, e.g. vidx-prod", "", "");
+
+    // -- status ----------------------------------------------------------------
+    let st = cli.command("status", "Show the models, instances and queues in the cluster");
+    st.opt("CLUSFER_JSON", "json", "", "flag", "Print JSON instead of tables");
 
     cli.command("version", "Print the version");
     cli

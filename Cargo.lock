@@ -225,7 +225,9 @@ dependencies = [
  "futures",
  "gethostname",
  "libc",
+ "lictor-core",
  "lictor-store-nats",
+ "lictor-types",
  "rand 0.10.5",
  "reqwest",
  "serde_json",
@@ -247,6 +249,10 @@ dependencies = [
  "bytes",
  "clusfer-proto",
  "futures",
+ "lictor-core",
+ "lictor-store",
+ "lictor-store-nats",
+ "lictor-types",
  "serde",
  "serde_json",
  "sha2",
@@ -264,7 +270,10 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "bytes",
+ "lictor-types",
+ "serde",
  "thiserror",
+ "ulid",
 ]
 
 [[package]]
@@ -272,13 +281,19 @@ name = "clusfer-worker"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "axum",
  "bytes",
  "clusfer-proto",
  "flate2",
  "futures",
+ "gethostname",
  "libc",
+ "lictor-core",
+ "lictor-store-nats",
+ "lictor-types",
  "reqwest",
  "rustls",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",
@@ -286,6 +301,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "ulid",
  "zip",
 ]
 
@@ -709,6 +725,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
+name = "humantime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+
+[[package]]
 name = "hyper"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -966,6 +988,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "lictor-core"
+version = "0.1.0"
+source = "git+https://github.com/wankdanker/lictor?rev=e4ce726d509bdd0b2e67352fc10f7d56917c0fad#e4ce726d509bdd0b2e67352fc10f7d56917c0fad"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "lictor-store",
+ "lictor-types",
+ "rand 0.10.5",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "lictor-store"
 version = "0.1.0"
 source = "git+https://github.com/wankdanker/lictor?rev=e4ce726d509bdd0b2e67352fc10f7d56917c0fad#e4ce726d509bdd0b2e67352fc10f7d56917c0fad"
@@ -994,6 +1038,16 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+]
+
+[[package]]
+name = "lictor-types"
+version = "0.1.0"
+source = "git+https://github.com/wankdanker/lictor?rev=e4ce726d509bdd0b2e67352fc10f7d56917c0fad#e4ce726d509bdd0b2e67352fc10f7d56917c0fad"
+dependencies = [
+ "humantime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use clusfer_gateway::{Auth, Config, Gateway};
+use clusfer_worker::announce::{Announcer, InstanceInfo, RegistrySettings};
 use clusfer_worker::{HttpEngine, Instance, PullOptions, health, pull};
 use futures::StreamExt;
 use lictor_store_nats::testing::NatsServer;
@@ -136,8 +137,67 @@ async fn worker(
         executor: Arc::new(HttpEngine::new(&stub.url)),
         healthy: health::always(),
     };
+    let announcer = register(nats_url, model, name, slots, None).await;
     tokio::spawn(pull::run(client, inst, opts(ack_wait), stop.clone()));
+    // The worker leaves the registry when it stops, as `clusfer worker` does.
+    let s = stop.clone();
+    tokio::spawn(async move {
+        s.cancelled().await;
+        announcer.shutdown().await;
+    });
     stop
+}
+
+/// Register an instance of `model` in the registry, as a worker does. Its endpoints are
+/// given (chat only), so nothing probes the stub engines. `health_url` adds a Lictor check.
+async fn register(nats_url: &str, model: &str, name: &str, slots: usize, health_url: Option<String>) -> Arc<Announcer> {
+    let client = async_nats::connect(nats_url).await.unwrap();
+    let hw = clusfer_worker::hw::detect(Some(clusfer_worker::hw::Accel::Cpu));
+    let node = format!("test-{}", rand_id());
+    let announcer = Announcer::start(client, &RegistrySettings::default(), node, &hw).await.unwrap();
+    let info = InstanceInfo {
+        model: model.into(),
+        n: 0,
+        engine: "external".into(),
+        engine_version: None,
+        source: None,
+        accel: hw.accel,
+        gpus: vec![],
+        mem: None,
+        slots,
+        context_length: Some(4096),
+        endpoints: Some(["chat".to_string()].into()),
+        features: Some(Default::default()),
+        base_url: "http://127.0.0.1:9".into(),
+        health_url,
+        worker: name.into(),
+    };
+    announcer.announce(info, health::always()).await.unwrap();
+    announcer
+}
+
+/// Wait until the gateway's registry catalog lists `model` (it loads in the background
+/// when the gateway starts before any worker).
+async fn wait_for_model(gw: &Gw, model: &str) {
+    for _ in 0..200 {
+        if gw.gw.model_summaries().contains_key(model) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the gateway never saw model {model}");
+}
+
+async fn models(gw: &Gw) -> Value {
+    reqwest::Client::new()
+        .get(format!("{}/v1/models", gw.url))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
 }
 
 /// Wait until the model's consumer exists, so the gateway knows the model.
@@ -182,6 +242,7 @@ async fn request_round_trip_and_metering() {
     let _w = worker(&server.url(), "tiny", "host-a/tiny/0", &engine, 4, Duration::from_secs(30)).await;
     wait_for_consumer(&server.url(), "tiny").await;
     let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "tiny").await;
 
     let (status, headers, body) = chat(&gw, "tiny", Some(KEY)).await;
     assert_eq!(status, 200, "{body}");
@@ -190,15 +251,7 @@ async fn request_round_trip_and_metering() {
     assert_eq!(headers["x-clusfer-worker"], "host-a/tiny/0");
     assert!(headers.contains_key("x-clusfer-job-id"));
 
-    let models: Value = reqwest::Client::new()
-        .get(format!("{}/v1/models", gw.url))
-        .bearer_auth(KEY)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let models = models(&gw).await;
     assert_eq!(models["data"][0]["id"], "tiny", "{models}");
 
     let metrics = reqwest::get(format!("{}/metrics", gw.url)).await.unwrap().text().await.unwrap();
@@ -236,6 +289,7 @@ async fn a_5xx_is_retried_on_another_worker() {
     let _b = worker(&server.url(), "m", "bad/m/0", &bad, 1, Duration::from_secs(30)).await;
     wait_for_consumer(&server.url(), "m").await;
     let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "m").await;
     let request = tokio::spawn({
         let url = gw.url.clone();
         async move { chat(&Gw { url, gw: gw.gw.clone() }, "m", Some(KEY)).await }
@@ -264,6 +318,7 @@ async fn three_failures_give_502() {
     let _b = worker(&server.url(), "m", "bad/m/0", &bad, 1, Duration::from_secs(30)).await;
     wait_for_consumer(&server.url(), "m").await;
     let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "m").await;
     let (status, _, body) = chat(&gw, "m", Some(KEY)).await;
     assert_eq!(status, 502, "{body}");
     assert_eq!(bad.hits.load(Ordering::SeqCst), 3);
@@ -278,6 +333,7 @@ async fn a_slow_engine_past_the_deadline_gives_504() {
     let _w = worker(&server.url(), "m", "slow/m/0", &slow, 1, Duration::from_secs(30)).await;
     wait_for_consumer(&server.url(), "m").await;
     let gw = gateway(&server.url(), |c| c.request_timeout = Duration::from_secs(1)).await;
+    wait_for_model(&gw, "m").await;
     let started = Instant::now();
     let (status, _, body) = chat(&gw, "m", Some(KEY)).await;
     assert_eq!(status, 504, "{body}");
@@ -292,7 +348,9 @@ async fn a_job_held_by_a_dead_worker_is_redelivered_and_answered_once() {
     let js = jetstream::new(async_nats::connect(&url).await.unwrap());
     // Create the consumer with a short ack wait, as if a worker had.
     let consumer = pull::consumer(&js, "m", 1, Duration::from_secs(2)).await.unwrap();
+    let _dead = register(&url, "m", "dead/m/0", 1, None).await;
     let gw = gateway(&url, |_| {}).await;
+    wait_for_model(&gw, "m").await;
     let request = tokio::spawn({
         let gw = Gw { url: gw.url.clone(), gw: gw.gw.clone() };
         async move { chat(&gw, "m", Some(KEY)).await }
@@ -321,13 +379,15 @@ async fn a_backed_up_queue_answers_429() {
     let Some(server) = nats() else { return };
     let url = server.url();
     let js = jetstream::new(async_nats::connect(&url).await.unwrap());
-    // The model is known (its consumer exists) but no worker is pulling.
+    // The model is known (registered, with a consumer) but no worker is pulling.
     pull::consumer(&js, "m", 1, Duration::from_secs(30)).await.unwrap();
+    let _idle = register(&url, "m", "idle/m/0", 1, None).await;
     let gw = gateway(&url, |c| {
         c.max_queue_age = Duration::from_millis(500);
         c.request_timeout = Duration::from_secs(5);
     })
     .await;
+    wait_for_model(&gw, "m").await;
     let waiting = tokio::spawn({
         let gw = Gw { url: gw.url.clone(), gw: gw.gw.clone() };
         async move { chat(&gw, "m", Some(KEY)).await }
@@ -356,6 +416,7 @@ async fn work_spreads_across_workers() {
     let _wb = worker(&url, "m", "b/m/0", &b, 2, Duration::from_secs(30)).await;
     wait_for_consumer(&url, "m").await;
     let gw = Arc::new(gateway(&url, |_| {}).await);
+    wait_for_model(&gw, "m").await;
     let mut reqs = Vec::new();
     for _ in 0..8 {
         let gw = gw.clone();
@@ -367,4 +428,72 @@ async fn work_spreads_across_workers() {
     let (ha, hb) = (a.hits.load(Ordering::SeqCst), b.hits.load(Ordering::SeqCst));
     assert_eq!(ha + hb, 8);
     assert!(ha > 0 && hb > 0, "a={ha} b={hb}: one worker did everything");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn models_come_from_the_registry() {
+    setup();
+    let Some(server) = nats() else { return };
+    let url = server.url();
+    // The gateway starts first: no worker has created the registry yet.
+    let gw = gateway(&url, |c| c.request_timeout = Duration::from_secs(1)).await;
+    assert_eq!(models(&gw).await["data"], json!([]));
+
+    let engine = stub(Mode::Ok, "a").await;
+    let a = worker(&url, "tiny", "a/tiny/0", &engine, 4, Duration::from_secs(30)).await;
+    let _b = worker(&url, "tiny", "b/tiny/0", &engine, 2, Duration::from_secs(30)).await;
+    wait_for_model(&gw, "tiny").await;
+    let mut listed = Value::Null;
+    for _ in 0..100 {
+        listed = models(&gw).await;
+        if listed["data"][0]["clusfer"]["healthy"] == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let m = &listed["data"][0];
+    assert_eq!(m["id"], "tiny", "{listed}");
+    assert_eq!(m["object"], "model");
+    assert_eq!(m["clusfer"]["slots"], 6, "{listed}");
+    assert_eq!(m["max_model_len"], 4096);
+    assert_eq!(m["capabilities"]["endpoints"], json!(["chat"]));
+    let one: Value = reqwest::Client::new()
+        .get(format!("{}/v1/models/tiny", gw.url))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["id"], "tiny");
+
+    // An endpoint no instance answers is refused at once.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/embeddings", gw.url))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "tiny", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert!(body["error"]["message"].as_str().unwrap().contains("does not support /v1/embeddings"), "{body}");
+
+    // A model whose only instance fails its health check is not listed, but still queues.
+    let _sick = register(&url, "sick", "c/sick/0", 1, Some("http://127.0.0.1:9/health".into())).await;
+    wait_for_model(&gw, "sick").await;
+    let ids: Vec<Value> = models(&gw).await["data"].as_array().unwrap().iter().map(|m| m["id"].clone()).collect();
+    assert_eq!(ids, vec![json!("tiny")]);
+    assert_eq!(chat(&gw, "sick", Some(KEY)).await.0, 504, "queued, then timed out");
+
+    // A worker that stops leaves the registry: its slots go away at once.
+    a.cancel();
+    for _ in 0..100 {
+        if models(&gw).await["data"][0]["clusfer"]["slots"] == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("worker a never left: {}", models(&gw).await);
 }

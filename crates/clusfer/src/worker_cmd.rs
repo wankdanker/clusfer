@@ -1,5 +1,6 @@
 //! `clusfer worker`.
 
+use clusfer_worker::announce::{self, Announcer};
 use clusfer_worker::engine::{self, Settings};
 use clusfer_worker::hw::{self, Accel};
 use clusfer_worker::spec::{self, ModelSpec};
@@ -92,14 +93,30 @@ pub async fn run(v: &Values) -> Result<(), String> {
     let stop_engines = CancellationToken::new();
     let started = engine::start(&specs, &plans, &hw, &programs, &settings, &stop_engines, &shutdown)?;
 
+    let registry = crate::registry_settings(v);
+    let node_id = announce::node_id(&settings.data_dir, &settings.worker_name);
+    let infos = started.infos;
     let result = async {
         let client = crate::connect(v, "worker").await?;
+        let announcer = Announcer::start(client.clone(), &registry, node_id.clone(), &hw).await?;
+        tracing::info!(node = %node_id, namespace = %registry.namespace, region = %registry.region, "registered with Lictor");
+        for (info, inst) in infos.into_iter().zip(&started.instances) {
+            announcer.announce(info, inst.healthy.clone()).await?;
+        }
         let mut tasks = Vec::new();
         for inst in started.instances {
             tasks.push(tokio::spawn(pull::run(client.clone(), inst, opts.clone(), shutdown.clone())));
         }
-        crate::shutdown_signal().await;
+        let fenced = tokio::select! {
+            _ = crate::shutdown_signal() => false,
+            _ = announcer.stopped() => true,
+        };
+        if fenced {
+            tracing::error!(node = %node_id, "another worker took over this node id (same --name and data directory?); stopping");
+        }
         tracing::info!("shutting down");
+        // Leave the registry first, so the gateway stops listing us while jobs drain.
+        announcer.shutdown().await;
         shutdown.cancel();
         for t in tasks {
             match t.await {
@@ -107,6 +124,9 @@ pub async fn run(v: &Values) -> Result<(), String> {
                 Ok(Err(e)) => tracing::warn!(error = %e, "pull loop ended with an error"),
                 Err(e) => tracing::warn!(error = %e, "pull loop panicked"),
             }
+        }
+        if fenced {
+            return Err(format!("node id {node_id} was taken over by another worker"));
         }
         Ok::<(), String>(())
     }

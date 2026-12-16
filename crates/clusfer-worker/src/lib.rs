@@ -1,5 +1,7 @@
 //! The clusfer worker: engines on localhost, a pull loop per engine instance.
 
+pub mod announce;
+pub mod caps;
 pub mod engine;
 pub mod executor;
 pub mod health;

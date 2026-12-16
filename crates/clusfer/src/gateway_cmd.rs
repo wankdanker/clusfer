@@ -29,6 +29,8 @@ pub async fn run(v: &Values) -> Result<(), String> {
     cfg.max_queue_age = crate::duration(v, "CLUSFER_MAX_QUEUE_AGE")?;
     cfg.max_body = v.int("CLUSFER_MAX_BODY") as usize;
     cfg.stream_replicas = v.int("CLUSFER_STREAM_REPLICAS") as usize;
+    cfg.registry_namespace = v.str("CLUSFER_REGISTRY_NAMESPACE").to_string();
+    cfg.registry_buckets = v.str("CLUSFER_REGISTRY_BUCKETS").to_string();
 
     let client = crate::connect(v, "gateway").await?;
     let gw = Gateway::start(client, cfg).await.map_err(|e| e.to_string())?;

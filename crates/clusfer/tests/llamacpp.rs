@@ -139,6 +139,43 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         }
     }
 
+    // The registry has both instances, probed: what llama.cpp answers, and the context
+    // each slot has (max-len).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let model = loop {
+        let list: Value =
+            client.get(format!("{gw}/v1/models")).bearer_auth(KEY).send().await.unwrap().json().await.unwrap();
+        let m = list["data"][0].clone();
+        if m["clusfer"]["healthy"] == 2 && m["capabilities"]["endpoints"].is_array() {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "capabilities never appeared: {list}\n{}", logs());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(model["id"], "tiny");
+    assert_eq!(model["clusfer"]["slots"], 4, "{model}");
+    assert_eq!(model["max_model_len"], 1024, "{model}");
+    let endpoints = model["capabilities"]["endpoints"].as_array().unwrap();
+    assert!(endpoints.contains(&json!("chat")) && endpoints.contains(&json!("completions")), "{model}");
+    assert!(!endpoints.contains(&json!("embeddings")), "started without --embeddings: {model}");
+    let refused = client
+        .post(format!("{gw}/v1/embeddings"))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "tiny", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    let status = Command::new(env!("CARGO_BIN_EXE_clusfer"))
+        .args(["status", "--json"])
+        .env("CLUSFER_NATS_URL", server.url())
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["instances"].as_array().unwrap().len(), 2, "{status}");
+    assert_eq!(status["models"][0]["model"], "tiny");
+
     // Stop worker a (drains, then stops its engine); b keeps answering everything.
     terminate(&mut a.0);
     let a_log = std::fs::read_to_string(dir.path().join("a.log")).unwrap();

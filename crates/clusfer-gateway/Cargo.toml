@@ -21,6 +21,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 ulid.workspace = true
+lictor-core.workspace = true
+lictor-store.workspace = true
+lictor-store-nats.workspace = true
+lictor-types.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

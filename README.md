@@ -18,7 +18,8 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
 > backpressure and token metering. Workers detect their hardware, install and supervise llama.cpp
 > (CPU, Apple Metal, Vulkan on NVIDIA and AMD) and vLLM (NVIDIA), and run several instances and
 > models per machine. llama.cpp on CPU is tested end to end in CI; the vLLM path has not run on a
-> GPU yet. Lictor registration comes next; see [Roadmap](#roadmap).
+> GPU yet. Workers register in Lictor, and `/v1/models` lists what the cluster serves with each
+> model's capabilities. See [Roadmap](#roadmap).
 
 ## Install
 
@@ -93,9 +94,12 @@ over the file.
 | `CLUSFER_NATS_TOKEN` | both | Token |
 | `CLUSFER_NATS_CREDS`, `CLUSFER_NATS_NKEY` | both | A `.creds` file, or an NKey seed file |
 | `CLUSFER_NATS_TLS_CA`, `_TLS_CERT`, `_TLS_KEY`, `_TLS_REQUIRED` | both | TLS and mutual TLS |
-| `CLUSFER_STREAM_REPLICAS` | both | Replicas of the `JOBS` stream when created (3 in a NATS cluster) |
+| `CLUSFER_STREAM_REPLICAS` | both | Replicas of the `JOBS` stream and registry buckets when created (3 in a NATS cluster) |
+| `CLUSFER_REGISTRY_NAMESPACE` | both | Lictor namespace (default `clusfer`); give clusters that share a NATS their own |
+| `CLUSFER_REGISTRY_BUCKETS` | both | Lictor bucket prefix (default `LICTOR`, shared with a Lictor deployment) |
 | `CLUSFER_MODEL` | worker | Models to serve, `;`-separated (or repeat `--model`) |
-| `CLUSFER_WORKER_NAME` | worker | Name in replies (default: host name) |
+| `CLUSFER_WORKER_NAME` | worker | Name in replies and the registry (default: host name); give each worker on one machine its own |
+| `CLUSFER_REGION` | worker | Where it runs, for status and the registry (e.g. `gcp-us-east1`, `runpod`, `home`) |
 | `CLUSFER_DATA_DIR` | worker | Engines and caches (default `/var/lib/clusfer` as root, else `~/.local/share/clusfer`) |
 | `CLUSFER_HF_HOME` | worker | Hugging Face cache for weights, shared by llama.cpp and vLLM (default `<data-dir>/hf`) |
 | `HF_TOKEN` | worker | Passed to engines, for gated models |
@@ -149,9 +153,29 @@ quantizations only when they have been checked to answer alike.
 
 ## The API
 
-`POST /v1/chat/completions`, `/v1/completions` and `/v1/embeddings` pass the body to the engine
-unchanged. `GET /v1/models` lists the models workers serve. `GET /metrics` gives Prometheus
-counters per key and model (requests by status, seconds, prompt and completion tokens).
+`POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses` and `/v1/rerank`
+pass the body to the engine unchanged. `GET /metrics` gives Prometheus counters per key and model
+(requests by status, seconds, prompt and completion tokens).
+
+`GET /v1/models` (and `/v1/models/<id>`) lists every model with at least one healthy instance in
+the cluster, built from the registry rather than from the engines, with what the cluster knows
+about it:
+
+```json
+{
+  "id": "tiny", "object": "model", "created": 0, "owned_by": "clusfer",
+  "max_model_len": 2048, "context_length": 2048,
+  "capabilities": { "endpoints": ["chat", "completions", "responses"], "features": ["tools"] },
+  "clusfer": { "instances": 2, "healthy": 2, "slots": 5, "engines": ["llamacpp"], "accels": ["cpu"], "regions": ["home"] }
+}
+```
+
+Each worker probes its engines once they are healthy, with one-token requests to every endpoint
+above (only 2xx counts), so this works for any OpenAI-compatible engine. Features come from
+llama.cpp's `/props` (tool calling, parallel tool calls, reasoning, vision, audio and video input)
+or, for other engines, from a probe with `tools` (vLLM only accepts it with tool calling on).
+Since a request can land on any instance, a model lists the endpoints and features *all* its
+healthy instances have, and the smallest context any of them has.
 
 | Situation | Answer |
 |---|---|
@@ -160,8 +184,25 @@ counters per key and model (requests by status, seconds, prompt and completion t
 | Worker dies mid-request | Redelivered after 60 s to another worker |
 | Deadline passes | `504` |
 | Oldest queued request older than `--max-queue-age` | `429` with `Retry-After` |
-| No worker has served the model | `404` |
+| No worker has the model registered | `404` |
+| The model's instances do not answer that endpoint | `400`, naming the endpoints they do |
+| Instances registered but none healthy (loading, restarting) | Queued until one is, or until the deadline |
 | `"stream": true` | `400` for now |
+
+## Status
+
+`clusfer status` (with the same NATS settings) shows the cluster: models with healthy instances,
+slots, context, queue (waiting, running, oldest) and capabilities, then every instance with its
+engine, GPUs, host and region. `--json` prints the same as JSON.
+
+```
+MODEL  HEALTHY  SLOTS  CONTEXT  WAITING  RUNNING  OLDEST  ENDPOINTS                   FEATURES
+tiny   2/2      5      2048     0        0        -       chat,completions,responses  -
+
+INSTANCE       STATUS   ENGINE    ACCEL  GPUS  SLOTS  HOST  REGION
+home-a/tiny/0  passing  llamacpp  cpu    -     2      vm    home
+home-b/tiny/0  passing  llamacpp  cpu    -     3      vm    home
+```
 
 ## How it works
 
@@ -171,11 +212,18 @@ many jobs as it has free slots, so fast and slow machines balance themselves. It
 its engine, publishes the engine's status and body to the gateway's reply subject, then
 acknowledges the job. Subjects, headers and stream settings are all in `crates/clusfer-proto`.
 
+Every worker embeds a [Lictor](https://github.com/wankdanker/lictor) agent on its own NATS
+connection and registers each instance (service `clusfer`, namespace `clusfer`) with its model,
+engine, hardware, slots, context and capabilities in metadata, and an HTTP check on the engine's
+health URL. The gateway reads the same registry from an in-memory catalog. A worker that stops
+leaves at once; one that dies drops out when its lease ends (30 s). With the default bucket prefix
+`LICTOR`, a Lictor deployment on the same NATS shows the instances too (`lictor discover clusfer`).
+
 | Crate | |
 |---|---|
-| `clusfer-proto` | Subjects, headers, job and reply encoding, stream and consumer settings |
-| `clusfer-worker` | Model specs, hardware detection, engine install, placement and supervision, the pull loop |
-| `clusfer-gateway` | The HTTP API, keys, queue checks, metering |
+| `clusfer-proto` | Subjects, headers, job and reply encoding, stream and consumer settings, registry metadata |
+| `clusfer-worker` | Model specs, hardware detection, engine install, placement and supervision, capability probes, registration, the pull loop |
+| `clusfer-gateway` | The HTTP API, keys, models from the registry, queue checks, metering |
 | `clusfer` | The binary and its CLYOPS command line |
 
 ## Development
@@ -198,8 +246,8 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
 1. ~~Engines~~ (done): llama.cpp and vLLM installed and supervised by the worker, hardware
    detection, several instances and models per machine. Still to do: check that weights fit
    before starting, a first vLLM run on an NVIDIA GPU, ROCm vLLM.
-2. Lictor registration: each instance registered with its hardware, slots and health; `/v1/models`
-   and `clusfer status` from the registry.
+2. ~~Lictor registration~~ (done): instances registered with hardware, slots, health and probed
+   capabilities; `/v1/models` and `clusfer status` from the registry.
 3. Deploy kit: plain Kubernetes manifests (Kustomize, for Flux) for NATS and the gateway, a worker
    image, an install script.
 4. Large bodies through the JetStream object store; streamed replies; cancellation on disconnect.

@@ -3,21 +3,29 @@
 //! Each request is checked (key, model, queue age), published as one job on
 //! `jobs.<model>`, and answered with the reply a worker sends to this
 //! gateway's reply subject. Bodies pass through untouched.
+//!
+//! Which models exist comes from the Lictor registry, where every worker registers each
+//! engine instance it runs: `/v1/models` lists the models with at least one healthy instance.
 
 mod metrics;
 
 use async_nats::jetstream::{self, stream::Stream};
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::Path;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use clusfer_proto::queue::{QueueInfo, queue_info};
+use clusfer_proto::registry::{self, ModelSummary};
 use clusfer_proto::{self as proto, Job, Reply};
 use futures::StreamExt;
+use lictor_core::{Observer, RegistryConfig};
+use lictor_types::{DiscoveryQuery, ServiceInstance};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -90,6 +98,10 @@ pub struct Config {
     pub max_body: usize,
     /// Replicas for the `JOBS` stream if this gateway creates it.
     pub stream_replicas: usize,
+    /// Lictor namespace the workers register in.
+    pub registry_namespace: String,
+    /// Lictor bucket prefix.
+    pub registry_buckets: String,
 }
 
 impl Config {
@@ -101,6 +113,8 @@ impl Config {
             max_queue_age: Duration::from_secs(120),
             max_body: 4 * 1024 * 1024,
             stream_replicas: 1,
+            registry_namespace: registry::DEFAULT_NAMESPACE.into(),
+            registry_buckets: registry::DEFAULT_BUCKET_PREFIX.into(),
         }
     }
 }
@@ -120,14 +134,10 @@ pub struct Gateway {
     cfg: Config,
     pending: Arc<Pending>,
     metrics: Metrics,
-    /// Per model: when it was checked, whether it is served, and its queue age.
-    queue_cache: Mutex<HashMap<String, (Instant, QueueState)>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct QueueState {
-    served: bool,
-    oldest_age: Duration,
+    /// Per model: when its queue was read, and what it held.
+    queue_cache: Mutex<HashMap<String, (Instant, QueueInfo)>>,
+    /// The registry catalog, once its buckets exist (the first worker creates them).
+    observer: Arc<OnceLock<Observer>>,
 }
 
 impl Gateway {
@@ -160,8 +170,57 @@ impl Gateway {
                 }
             }
         });
+        let observer: Arc<OnceLock<Observer>> = Arc::default();
+        let store: Arc<dyn lictor_store::Store> = Arc::new(lictor_store_nats::NatsStore::from_client(client));
+        let rcfg = RegistryConfig { bucket_prefix: cfg.registry_buckets.clone(), ..Default::default() };
+        let slot = observer.clone();
+        let first = Observer::start(store.clone(), rcfg.clone()).await;
+        match first {
+            Ok(o) => {
+                let _ = slot.set(o);
+            }
+            Err(e) => {
+                tracing::info!(error = %e, "registry not readable yet (no worker has started?); retrying in the background");
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        match Observer::start(store.clone(), rcfg.clone()).await {
+                            Ok(o) => {
+                                tracing::info!("registry catalog loaded");
+                                let _ = slot.set(o);
+                                return;
+                            }
+                            Err(e) => tracing::debug!(error = %e, "registry not readable yet"),
+                        }
+                    }
+                });
+            }
+        }
         tracing::info!(gateway = %cfg.gateway_id, "gateway ready");
-        Ok(Arc::new(Gateway { js, stream, cfg, pending, metrics: Metrics::default(), queue_cache: Mutex::default() }))
+        Ok(Arc::new(Gateway {
+            js,
+            stream,
+            cfg,
+            pending,
+            metrics: Metrics::default(),
+            queue_cache: Mutex::default(),
+            observer,
+        }))
+    }
+
+    /// Every registered instance in the gateway's namespace, healthy or not.
+    pub fn instances(&self) -> Vec<ServiceInstance> {
+        match self.observer.get() {
+            Some(o) => o
+                .catalog()
+                .discover(&DiscoveryQuery::service(registry::SERVICE).namespace(&self.cfg.registry_namespace)),
+            None => Vec::new(),
+        }
+    }
+
+    /// Every model with a registered instance, rolled up.
+    pub fn model_summaries(&self) -> std::collections::BTreeMap<String, ModelSummary> {
+        registry::summarize(&self.instances())
     }
 
     pub fn config(&self) -> &Config {
@@ -173,58 +232,28 @@ impl Gateway {
         let limit = self.cfg.max_body;
         Router::new()
             .route("/v1/models", get(models))
+            .route("/v1/models/{*id}", get(model))
             .route("/v1/chat/completions", post(completion))
             .route("/v1/completions", post(completion))
             .route("/v1/embeddings", post(completion))
+            .route("/v1/responses", post(completion))
+            .route("/v1/rerank", post(completion))
             .route("/metrics", get(metrics_text))
             .route("/healthz", get(|| async { "ok" }))
             .layer(DefaultBodyLimit::max(limit))
             .with_state(self.clone())
     }
 
-    /// Whether `model` has a consumer (some worker has served it), and how long its oldest
-    /// undelivered job has waited. Cached for a second per model.
-    async fn queue_state(&self, model: &str) -> QueueState {
-        if let Some((at, s)) = self.queue_cache.lock().expect("cache").get(model)
+    /// A model's queue, cached for a second.
+    async fn queue(&self, model: &str) -> QueueInfo {
+        if let Some((at, q)) = self.queue_cache.lock().expect("cache").get(model)
             && at.elapsed() < Duration::from_secs(1)
         {
-            return *s;
+            return *q;
         }
-        let state = match self.stream.consumer_info(proto::consumer_name(model)).await {
-            Err(_) => QueueState { served: false, oldest_age: Duration::ZERO },
-            Ok(info) if info.num_pending == 0 => QueueState { served: true, oldest_age: Duration::ZERO },
-            Ok(info) => {
-                let next = self
-                    .stream
-                    .raw_message_builder()
-                    .sequence(info.delivered.stream_sequence + 1)
-                    .next_by_subject(proto::job_subject(model))
-                    .send()
-                    .await;
-                let age = next
-                    .ok()
-                    .and_then(|m| m.headers.get(proto::header::JOB_ID).map(|v| v.as_str().to_string()))
-                    .and_then(|id| ulid::Ulid::from_string(&id).ok())
-                    .map(|u| Duration::from_millis(proto::now_ms().saturating_sub(u.timestamp_ms())))
-                    .unwrap_or(Duration::ZERO);
-                QueueState { served: true, oldest_age: age }
-            }
-        };
-        self.queue_cache.lock().expect("cache").insert(model.to_string(), (Instant::now(), state));
-        state
-    }
-
-    /// Models some worker has served (one durable consumer each).
-    async fn model_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut list = self.stream.consumer_names();
-        while let Some(Ok(name)) = list.next().await {
-            if let Some(token) = name.strip_prefix("w-") {
-                names.push(token.replace('~', "."));
-            }
-        }
-        names.sort();
-        names
+        let q = queue_info(&self.stream, model).await;
+        self.queue_cache.lock().expect("cache").insert(model.to_string(), (Instant::now(), q));
+        q
     }
 }
 
@@ -271,10 +300,25 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
     if proto::validate_model(&model).is_err() {
         return error(StatusCode::NOT_FOUND, "invalid_request_error", &format!("unknown model '{model}'"));
     }
-    let queue = gw.queue_state(&model).await;
-    if !queue.served {
+    // Known while any worker has it registered, healthy or not: a model whose engines are
+    // loading or restarting queues its requests rather than failing them.
+    let summaries = gw.model_summaries();
+    let Some(summary) = summaries.get(&model) else {
         return error(StatusCode::NOT_FOUND, "invalid_request_error", &format!("no worker serves model '{model}'"));
+    };
+    // Once the model's healthy instances have been probed, refuse what none of them answers
+    // rather than queueing it.
+    if let (Some(endpoints), Some(name)) = (&summary.endpoints, registry::endpoint_of(uri.path()))
+        && !endpoints.contains(name)
+    {
+        let offered = endpoints.iter().cloned().collect::<Vec<_>>().join(", ");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("model '{model}' does not support {} (it offers: {offered})", uri.path()),
+        );
     }
+    let queue = gw.queue(&model).await;
     if queue.oldest_age > gw.cfg.max_queue_age {
         gw.metrics.record(&key_id, &model, 429, None, started.elapsed());
         let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "the queue for this model is full");
@@ -343,17 +387,52 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
     resp
 }
 
+/// A model as `/v1/models` shows it: OpenAI's fields, the context length under the names
+/// vLLM and OpenRouter use, and what the cluster has of it.
+fn model_object(m: &ModelSummary) -> serde_json::Value {
+    let mut o = serde_json::json!({
+        "id": m.model,
+        "object": "model",
+        "created": 0,
+        "owned_by": "clusfer",
+        "capabilities": {
+            "endpoints": m.endpoints,
+            "features": m.features,
+        },
+        "clusfer": {
+            "instances": m.instances,
+            "healthy": m.healthy,
+            "slots": m.slots,
+            "engines": m.engines,
+            "accels": m.accels,
+            "regions": m.regions,
+        }
+    });
+    if let Some(ctx) = m.context_length {
+        o["max_model_len"] = ctx.into();
+        o["context_length"] = ctx.into();
+    }
+    o
+}
+
 async fn models(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     if gw.cfg.auth.check(&headers).is_none() {
         return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
     }
-    let data: Vec<_> = gw
-        .model_names()
-        .await
-        .into_iter()
-        .map(|id| serde_json::json!({ "id": id, "object": "model", "created": 0, "owned_by": "clusfer" }))
-        .collect();
+    let data: Vec<_> = gw.model_summaries().values().filter(|m| m.healthy > 0).map(model_object).collect();
     axum::Json(serde_json::json!({ "object": "list", "data": data })).into_response()
+}
+
+async fn model(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if gw.cfg.auth.check(&headers).is_none() {
+        return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
+    }
+    match gw.model_summaries().get(&id).filter(|m| m.healthy > 0) {
+        Some(m) => axum::Json(model_object(m)).into_response(),
+        None => {
+            error(StatusCode::NOT_FOUND, "invalid_request_error", &format!("no healthy worker serves model '{id}'"))
+        }
+    }
 }
 
 async fn metrics_text(State(gw): State<Arc<Gateway>>) -> Response {

@@ -19,6 +19,12 @@ tokio-util.workspace = true
 tracing.workspace = true
 rustls.workspace = true
 sha2.workspace = true
+lictor-core.workspace = true
+lictor-store-nats.workspace = true
+lictor-types.workspace = true
+gethostname.workspace = true
+ulid.workspace = true
+serde_json.workspace = true
 flate2.workspace = true
 tar.workspace = true
 zip.workspace = true
@@ -29,3 +35,4 @@ libc.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+axum.workspace = true
