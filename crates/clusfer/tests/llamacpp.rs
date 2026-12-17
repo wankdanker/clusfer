@@ -185,7 +185,8 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     second.push(b1["choices"][0]["message"].clone());
     second.push(json!({"role": "user", "content": "And another"}));
     let r2 = turn(Value::Array(second)).await.unwrap();
-    assert_eq!(r2.headers()["x-clusfer-affinity"], "pinned");
+    // Logs on failure: this once came back "new" in CI (w1 not seen as healthy?).
+    assert_eq!(r2.headers()["x-clusfer-affinity"], "pinned", "turn 1 went to {w1}\n{}", logs());
     assert_eq!(r2.headers()["x-clusfer-worker"].to_str().unwrap(), w1);
     let b2: Value = r2.json().await.unwrap();
     let cached = b2["timings"]["cache_n"].as_u64().unwrap_or(0);

@@ -83,11 +83,12 @@ JetStream's API stream by stream (`JOBS`, the object store `OBJ_bodies`, the reg
 |---|---|---|
 | `gateway` | `jobs.>`, `cancel.>`, and the JetStream API for `JOBS` (including reading the oldest waiting job, for the queue-age 429), `OBJ_bodies` and the registry | `replies.>`, `_INBOX.>` |
 | `worker` | `replies.>`, acks on `JOBS`, consumers on `JOBS`, the object store and the registry | `notify.jobs.>`, `cancel.>`, `_INBOX.>` |
-| `observer` | Queue sizes on `JOBS` and the registry, read-only; no job contents (so `clusfer status` shows `?` for the oldest job's age) | `_INBOX.>` |
+| `observer` | Queue sizes on `JOBS` and the registry, read-only; no job contents (so `clusfer status` shows `?` for the oldest job's age, and NATS logs a refused `$JS.API.STREAM.MSG.GET.JOBS` when it runs during a backlog) | `_INBOX.>` |
 
 A test in CI (`production_nats_permissions` in `crates/clusfer/tests/cli.rs`) runs this
 `nats.conf` with TLS and checks that a gateway, a worker and `clusfer status` work under these
-users with no permission violations, including the 429 for a backed-up queue. If the gateway
+users, including the 429 for a backed-up queue and status during a backlog, with no
+permission violation but that expected one. If the gateway
 cannot read the oldest job it logs a warning and stops answering 429 for queue age.
 If you change `CLUSFER_REGISTRY_BUCKETS`, rename `LICTOR_` in the config to match. If NATS also
 serves other applications, give clusfer its own account so their subjects never meet.

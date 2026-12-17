@@ -692,7 +692,7 @@ async fn production_nats_permissions() {
     assert_eq!(send("first".into()).await, 200);
 
     // Fill the queue, then ask again once its oldest job has waited over a second.
-    let queued: Vec<_> = (0..3).map(|i| tokio::spawn(send(format!("queued {i}")))).collect();
+    let queued: Vec<_> = (0..5).map(|i| tokio::spawn(send(format!("queued {i}")))).collect();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let mut got = 0;
     for _ in 0..20 {
@@ -703,6 +703,21 @@ async fn production_nats_permissions() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(got, 429, "a backed-up queue must answer 429 under the production permissions");
+
+    // The observer during the backlog: it sees the queue's size, not job contents, so the
+    // oldest job's age is unknown ("?", null in JSON) rather than an error or a zero.
+    let mut args = vec!["status".to_string(), "--json".to_string()];
+    args.extend(as_user("observer", "opw"));
+    let o = run(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let j: Value = serde_json::from_slice(&o.stdout).expect("status --json");
+    let q = &j["models"][0]["queue"];
+    assert!(q["waiting"].as_u64().unwrap() >= 1, "{j}");
+    assert!(q["oldest_age"].is_null(), "{j}");
+    args.remove(1);
+    let o = run(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+    let row = stdout(&o).lines().find(|l| l.starts_with("slow")).unwrap_or_default().to_string();
+    assert_eq!(row.split_whitespace().nth(6), Some("?"), "OLDEST column: {row}");
     for q in queued {
         assert_eq!(q.await.unwrap(), 200);
     }
@@ -722,6 +737,14 @@ async fn production_nats_permissions() {
     let (status, log) = gateway.terminate();
     assert!(status.success(), "gateway: {log}");
     assert!(!log.contains("queue age is unknown"), "{log}");
+    // The only refusal: the observer asking for the oldest job during the backlog.
     let nats_log = nats.log();
-    assert!(!nats_log.contains("Violation"), "permission violations:\n{nats_log}");
+    let refused: Vec<&str> = nats_log.lines().filter(|l| l.contains("Violation")).collect();
+    assert!(!refused.is_empty(), "the observer should have been refused job contents");
+    for l in refused {
+        assert!(
+            l.contains("user:observer") && l.ends_with("Subject \"$JS.API.STREAM.MSG.GET.JOBS\""),
+            "unexpected: {l}"
+        );
+    }
 }

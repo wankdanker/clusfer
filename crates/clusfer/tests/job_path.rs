@@ -999,6 +999,8 @@ async fn bodies_bigger_than_a_nats_message_go_through_the_object_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cluster_recovers_when_nats_restarts() {
     setup();
+    // The worker's warnings (a fetch left unanswered by the restart) show with --nocapture.
+    let _ = tracing_subscriber::fmt().with_env_filter("clusfer_worker=warn").with_test_writer().try_init();
     let Some(mut server) = nats() else { return };
     let engine = stub(Mode::Ok, "a").await;
     let _w = worker(&server.url(), "tiny", "host-a/tiny/0", &engine, 2, Duration::from_secs(30)).await;

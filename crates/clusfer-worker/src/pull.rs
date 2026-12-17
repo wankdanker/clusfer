@@ -107,20 +107,31 @@ impl Queue {
     }
 
     /// Take up to `max` waiting jobs without waiting for more.
+    ///
+    /// The pull request is `no_wait`, which the server answers at once, but a request or
+    /// answer lost while the connection drops (a broker restart) is never answered and
+    /// async-nats would wait forever: the whole fetch is bounded by [`FETCH_TIMEOUT`].
     async fn take(&mut self, stream: &Stream, max: usize, into: &mut Vec<jetstream::Message>) {
-        match self.consumer.fetch().max_messages(max).messages().await {
-            Ok(mut batch) => {
-                while let Some(m) = batch.next().await {
-                    match m {
-                        Ok(m) => into.push(m),
-                        Err(e) => {
-                            tracing::debug!(queue = self.name(), error = %e, "fetch ended");
-                            break;
+        let fetch = async {
+            match self.consumer.fetch().max_messages(max).messages().await {
+                Ok(mut batch) => {
+                    while let Some(m) = batch.next().await {
+                        match m {
+                            Ok(m) => into.push(m),
+                            Err(e) => {
+                                tracing::debug!(queue = self.name(), error = %e, "fetch ended");
+                                break;
+                            }
                         }
                     }
+                    Ok(())
                 }
+                Err(e) => Err(e),
             }
-            Err(e) => {
+        };
+        match tokio::time::timeout(FETCH_TIMEOUT, fetch).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
                 // A pinned consumer left unused for an hour (the engine was down) is removed
                 // by the server: make it again.
                 tracing::warn!(queue = self.name(), error = %e, "fetch failed; binding the queue again");
@@ -128,9 +139,16 @@ impl Queue {
                     *self = q;
                 }
             }
+            Err(_) => {
+                // Jobs already taken are kept; the rest of the request is abandoned.
+                tracing::warn!(queue = self.name(), "no answer to a fetch (connection lost?); asking again");
+            }
         }
     }
 }
+
+/// Longest a fetch may go unanswered before it is asked again.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Run `instance` until `shutdown` fires, then finish the jobs in hand.
 pub async fn run(
