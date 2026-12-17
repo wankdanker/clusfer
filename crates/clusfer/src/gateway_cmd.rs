@@ -28,6 +28,7 @@ pub async fn run(v: &Values) -> Result<(), String> {
     cfg.request_timeout = crate::duration(v, "CLUSFER_REQUEST_TIMEOUT")?;
     cfg.max_queue_age = crate::duration(v, "CLUSFER_MAX_QUEUE_AGE")?;
     cfg.max_body = v.int("CLUSFER_MAX_BODY") as usize;
+    cfg.key_max_in_flight = v.int("CLUSFER_KEY_MAX_IN_FLIGHT") as usize;
     cfg.stream_replicas = v.int("CLUSFER_STREAM_REPLICAS") as usize;
     cfg.registry_namespace = v.str("CLUSFER_REGISTRY_NAMESPACE").to_string();
     cfg.registry_buckets = v.str("CLUSFER_REGISTRY_BUCKETS").to_string();

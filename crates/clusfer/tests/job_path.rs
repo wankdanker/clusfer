@@ -647,6 +647,34 @@ async fn a_backed_up_queue_answers_429() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_key_cannot_have_more_than_its_share_in_flight() {
+    setup();
+    let Some(server) = nats() else { return };
+    let engine = stub(Mode::Sleep(Duration::from_millis(1500)), "a").await;
+    let _w = worker(&server.url(), "m", "a/m/0", &engine, 4, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "m").await;
+    let gw = gateway(&server.url(), |c| c.key_max_in_flight = 2).await;
+    wait_for_model(&gw, "m").await;
+    let first: Vec<_> = (0..2)
+        .map(|_| {
+            let gw = Gw { url: gw.url.clone(), gw: gw.gw.clone() };
+            tokio::spawn(async move { chat(&gw, "m", Some(KEY)).await.0 })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, headers, body) = chat(&gw, "m", Some(KEY)).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(headers["retry-after"], "1");
+    assert!(body["error"]["message"].as_str().unwrap().contains("2 requests in flight"), "{body}");
+    for t in first {
+        assert_eq!(t.await.unwrap(), 200);
+    }
+    // Finished requests free their places.
+    assert_eq!(chat(&gw, "m", Some(KEY)).await.0, 200);
+    assert_eq!(engine.hits.load(Ordering::SeqCst), 3, "the refused request never reached the engine");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn work_spreads_across_workers() {
     setup();
     let Some(server) = nats() else { return };
@@ -969,6 +997,43 @@ async fn a_question_about_a_cached_clip_waits_for_its_busy_instance() {
         assert_eq!(header(&h, "x-clusfer-affinity"), "pinned");
     }
     assert_eq!(fast.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backed_up_clip_queue_answers_429() {
+    setup();
+    let Some(server) = nats() else { return };
+    let slow = stub(Mode::Sleep(Duration::from_secs(3)), "slow").await;
+    let _s = worker(&server.url(), "jev", "slow/jev/0", &slow, 1, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "jev").await;
+    let gw = gateway(&server.url(), |c| c.max_queue_age = Duration::from_millis(500)).await;
+    wait_for_model(&gw, "jev").await;
+    let url = format!("{}/v1/systemone", gw.url);
+    let ask = move |video: Value| {
+        let url = url.clone();
+        async move {
+            reqwest::Client::new()
+                .post(url)
+                .bearer_auth(KEY)
+                .json(&json!({"model": "jev", "video": video, "questions": {"q": {"type": "noul"}}}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let first: Value = ask(json!({"path": "/data/a.ts"})).await.json().await.unwrap();
+    let clip = first["clip"].as_str().unwrap().to_string();
+    // One question runs on the one-slot instance and one waits in its own queue; once that one
+    // has waited past max_queue_age, more questions about the clip are turned away.
+    let running = tokio::spawn(ask(json!({"clip": clip})));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let queued = tokio::spawn(ask(json!({"clip": clip})));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let refused = ask(json!({"clip": clip})).await;
+    assert_eq!(refused.status().as_u16(), 429);
+    assert_eq!(refused.headers()["retry-after"], "30");
+    assert_eq!(running.await.unwrap().status(), 200);
+    assert_eq!(queued.await.unwrap().status(), 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

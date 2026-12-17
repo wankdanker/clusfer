@@ -6,8 +6,11 @@
 //! gives the instance: for vLLM `tp x mem x GPU memory`; for llama.cpp the memory of its
 //! GPUs, or the machine's memory on CPU and Apple. Weights that do not fit a GPU budget are
 //! an error; on CPU only a warning, since llama.cpp maps the file and runs (slowly) anyway.
-//! Leaving less than a tenth of the budget (for the KV cache) is a warning. When the size
-//! cannot be found (offline, a URL, an unknown layout) the check is skipped.
+//! Leaving too little of the budget is a warning: a tenth for llama.cpp (its KV cache), a
+//! quarter for vLLM, which also needs room for activations, CUDA graphs and a KV cache for up
+//! to 64 sequences (such a model may still run out of memory at start until `mem=` or
+//! `max-len=` is tuned). When the size cannot be found (offline, a URL, an unknown layout)
+//! the check is skipped.
 
 use crate::engine::{Kind, Plan};
 use crate::hw::Hardware;
@@ -38,9 +41,23 @@ pub fn budget_mib(plan: &Plan, hw: &Hardware) -> (u64, bool) {
     }
 }
 
-/// `Ok(None)` if it fits, `Ok(Some(warning))` if it is tight or over a soft budget, `Err` if
-/// it cannot fit.
-pub fn verdict(label: &str, weights: u64, budget_mib: u64, strict: bool) -> Result<Option<String>, String> {
+/// The share of an instance's budget that should stay free beyond the weights.
+pub fn headroom(kind: Kind) -> f64 {
+    match kind {
+        Kind::Vllm => 0.25,
+        _ => 0.10,
+    }
+}
+
+/// `Ok(None)` if it fits, `Ok(Some(warning))` if it is tight (less than `headroom` of the
+/// budget left) or over a soft budget, `Err` if it cannot fit.
+pub fn verdict(
+    label: &str,
+    weights: u64,
+    budget_mib: u64,
+    strict: bool,
+    headroom: f64,
+) -> Result<Option<String>, String> {
     let (w, b) = (weights / MIB, budget_mib);
     if b == 0 {
         return Ok(None);
@@ -54,8 +71,11 @@ pub fn verdict(label: &str, weights: u64, budget_mib: u64, strict: bool) -> Resu
             Ok(Some(format!("{what}; it will page from disk")))
         };
     }
-    if w * 10 > b * 9 {
-        return Ok(Some(format!("{what}: little is left for the context (KV cache)")));
+    if w as f64 > b as f64 * (1.0 - headroom) {
+        return Ok(Some(format!(
+            "{what}: little is left for the context (KV cache); if the engine runs out of memory, \
+             lower max-len= or slots=, or raise mem="
+        )));
     }
     Ok(None)
 }
@@ -84,6 +104,9 @@ fn has_token(hay: &str, needle: &str) -> bool {
 }
 
 /// The weights vLLM loads from a repo listing: top-level safetensors, else PyTorch bins.
+/// Subfolders are left out on purpose: vLLM loads a repo's top level only, and subfolders
+/// such as `original/` hold second copies that would double the size. A repo with weights
+/// only in subfolders gives nothing here, so its check is skipped.
 pub fn safetensors_files(files: &[RepoFile]) -> Vec<&RepoFile> {
     let top = |ext: &str| -> Vec<&RepoFile> {
         files.iter().filter(|f| f.kind == "file" && !f.path.contains('/') && f.path.ends_with(ext)).collect()
@@ -162,7 +185,7 @@ pub async fn check_at(endpoint: &str, specs: &[ModelSpec], plans: &[Plan], hw: &
             continue;
         };
         let (budget, strict) = budget_mib(p, hw);
-        match verdict(&p.label(), weights, budget, strict) {
+        match verdict(&p.label(), weights, budget, strict, headroom(p.kind)) {
             Ok(None) => {
                 tracing::info!(instance = %p.label(), weights_mib = weights / MIB, budget_mib = budget, "weights fit")
             }
@@ -221,11 +244,14 @@ mod tests {
         assert_eq!(budget_mib(&plan(Kind::LlamaCpp, vec![], None), &hw), (65536, false));
 
         let gib = 1024 * MIB;
-        assert_eq!(verdict("m/0", 10 * gib, 24576, true), Ok(None));
-        assert!(verdict("m/0", 23 * gib, 24576, true).unwrap().unwrap().contains("little is left"));
-        let err = verdict("m/0", 30 * gib, 24576, true).unwrap_err();
+        assert_eq!(verdict("m/0", 10 * gib, 24576, true, 0.1), Ok(None));
+        assert!(verdict("m/0", 23 * gib, 24576, true, 0.1).unwrap().unwrap().contains("little is left"));
+        // vLLM wants a quarter free: 20 of 24 GiB is fine for llama.cpp, tight for vLLM.
+        assert_eq!(verdict("m/0", 20 * gib, 24576, true, headroom(Kind::LlamaCpp)), Ok(None));
+        assert!(verdict("m/0", 20 * gib, 24576, true, headroom(Kind::Vllm)).unwrap().unwrap().contains("max-len"));
+        let err = verdict("m/0", 30 * gib, 24576, true, 0.1).unwrap_err();
         assert!(err.contains("30.0 GiB") && err.contains("24.0 GiB"), "{err}");
-        assert!(verdict("m/0", 30 * gib, 24576, false).unwrap().unwrap().contains("page from disk"));
+        assert!(verdict("m/0", 30 * gib, 24576, false, 0.1).unwrap().unwrap().contains("page from disk"));
     }
 
     /// A Hugging Face stand-in: listings for two repos, 404 for the rest.

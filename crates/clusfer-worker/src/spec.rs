@@ -7,6 +7,8 @@
 //! `lora=name=source` (repeatable) serves a LoRA adapter of the model as its own public
 //! model name. `endpoints=systemone` (several joined by `+`) says what the model answers
 //! instead of probing for it, for a server that rejects the probe requests.
+//! `alias=name` (repeatable, or several joined by `+`) serves the model under more names, so
+//! some workers can be addressed apart from the rest: `qwen=...,alias=ccr.qwen`.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +25,7 @@ pub const KEYS: &[&str] = &[
     "max-len",
     "args",
     "lora",
+    "alias",
     "endpoints",
     "threads",
 ];
@@ -44,6 +47,8 @@ pub struct ModelSpec {
     pub source: Option<String>,
     pub options: BTreeMap<String, String>,
     pub loras: Vec<Lora>,
+    /// More public names for the model itself (not its adapters).
+    pub aliases: Vec<String>,
 }
 
 impl ModelSpec {
@@ -94,6 +99,7 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
     clusfer_proto::validate_model(&name).map_err(|e| format!("--model '{spec}': {e}"))?;
     let mut options: BTreeMap<String, String> = BTreeMap::new();
     let mut loras: Vec<Lora> = Vec::new();
+    let mut aliases: Vec<String> = Vec::new();
     let mut last = String::new();
     for part in parts {
         // `gpus=0,1`: a bare number after gpus= continues its list.
@@ -116,10 +122,21 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
                 .filter(|(_, s)| !s.is_empty())
                 .ok_or_else(|| format!("--model '{spec}': lora= takes name=source, got '{v}'"))?;
             clusfer_proto::validate_model(n).map_err(|e| format!("--model '{spec}': lora {e}"))?;
-            if n == name || loras.iter().any(|l| l.name == n) {
+            if n == name || loras.iter().any(|l| l.name == n) || aliases.iter().any(|a| a == n) {
                 return Err(format!("--model '{spec}': the name '{n}' is used twice"));
             }
             loras.push(Lora { name: n.to_string(), source: src.to_string() });
+            last = k.to_string();
+            continue;
+        }
+        if k == "alias" {
+            for a in v.split('+').map(str::trim) {
+                clusfer_proto::validate_model(a).map_err(|e| format!("--model '{spec}': alias {e}"))?;
+                if a == name || aliases.iter().any(|x| x == a) || loras.iter().any(|l| l.name == a) {
+                    return Err(format!("--model '{spec}': the name '{a}' is used twice"));
+                }
+                aliases.push(a.to_string());
+            }
             last = k.to_string();
             continue;
         }
@@ -128,7 +145,7 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
         }
         last = k.to_string();
     }
-    Ok(ModelSpec { name, source, options, loras })
+    Ok(ModelSpec { name, source, options, loras, aliases })
 }
 
 /// Split on commas outside double quotes, removing the quotes.
@@ -160,6 +177,17 @@ mod tests {
         assert_eq!(s.endpoints().unwrap().unwrap().len(), 2);
         assert!(parse("x,endpoints=talk").unwrap().endpoints().unwrap_err().contains("not one of"));
         assert_eq!(parse("x").unwrap().endpoints().unwrap(), None);
+    }
+
+    #[test]
+    fn aliases() {
+        let s = parse("qwen=org/q-GGUF:Q8_0,alias=ccr.qwen,alias=a+b,slots=2").unwrap();
+        assert_eq!(s.aliases, ["ccr.qwen", "a", "b"]);
+        assert!(parse("qwen=x,alias=qwen").is_err());
+        assert!(parse("qwen=x,alias=a,alias=a").is_err());
+        assert!(parse("qwen=x,alias=a,lora=a=y").is_err());
+        assert!(parse("qwen=x,lora=a=y,alias=a").is_err());
+        assert!(parse("qwen=x,alias=a b").is_err());
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! unused for its TTL.
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,13 +19,56 @@ use std::time::{Duration, Instant};
 /// How much of a plain-text prompt goes into its key.
 const PROMPT_PREFIX: usize = 4096;
 
+/// The fields of a request body the gateway reads. Everything else, such as the rest of a
+/// long conversation or its images, is skipped without being parsed into a tree, and the
+/// fields kept are borrowed text, parsed only when needed.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct Head<'a> {
+    #[serde(borrow, default)]
+    model: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    prompt_cache_key: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    messages: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    prompt: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    instructions: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    video: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    state: Option<&'a RawValue>,
+}
+
+fn parse(raw: Option<&RawValue>) -> Value {
+    raw.and_then(|r| serde_json::from_str(r.get()).ok()).unwrap_or(Value::Null)
+}
+
+fn text(raw: Option<&RawValue>) -> Option<String> {
+    raw.and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+}
+
+impl Head<'_> {
+    /// The model it names, if a string.
+    pub fn model(&self) -> Option<String> {
+        text(self.model)
+    }
+
+    /// The System One clip it asks about, if any.
+    pub fn clip(&self) -> Option<String> {
+        parse(self.video)["clip"].as_str().map(str::to_string)
+    }
+}
+
 /// A conversation's key for `model`, if the request has one.
-pub fn key(model: &str, path: &str, headers: &axum::http::HeaderMap, body: &Value) -> Option<u128> {
+pub fn key(model: &str, path: &str, headers: &axum::http::HeaderMap, body: &Head) -> Option<u128> {
     let explicit = headers
         .get("x-session-affinity")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
-        .or_else(|| body["prompt_cache_key"].as_str().map(str::to_string))
+        .or_else(|| text(body.prompt_cache_key))
         .filter(|k| !k.is_empty());
     let material = match explicit {
         Some(k) => format!("key\0{k}"),
@@ -53,34 +97,38 @@ fn hash(model: &str, material: &str) -> u128 {
 }
 
 /// The part of a request that stays the same for the rest of its conversation.
-fn prefix(path: &str, body: &Value) -> Option<String> {
+fn prefix(path: &str, body: &Head) -> Option<String> {
     match path {
-        "/v1/chat/completions" => through_first_user(body["messages"].as_array()?),
+        "/v1/chat/completions" => through_first_user(body.messages?),
         "/v1/completions" => {
-            let p = &body["prompt"];
-            let text = p.as_str().or_else(|| p.as_array()?.first()?.as_str())?;
-            Some(head(text))
+            let first = match text(body.prompt) {
+                Some(t) => t,
+                None => {
+                    let list: Vec<&RawValue> = serde_json::from_str(body.prompt?.get()).ok()?;
+                    text(Some(list.first()?))?
+                }
+            };
+            Some(head(&first))
         }
         "/v1/responses" => {
-            let instructions = body["instructions"].as_str().unwrap_or("");
-            let input = &body["input"];
-            let rest = match input.as_str() {
-                Some(text) => head(text),
-                None => through_first_user(input.as_array()?)?,
+            let instructions = text(body.instructions).unwrap_or_default();
+            let rest = match text(body.input) {
+                Some(t) => head(&t),
+                None => through_first_user(body.input?)?,
             };
             Some(format!("{instructions}\0{rest}"))
         }
         "/v1/systemone" => {
             // A video question is about a clip the server caches: follow-ups name the clip it
             // returned (see `clip_key`), or the same file or URL again.
-            let v = &body["video"];
+            let v = parse(body.video);
             if let Some(c) = v["clip"].as_str() {
                 return Some(clip_material(c));
             }
             if let Some(src) = v["path"].as_str().or_else(|| v["url"].as_str()) {
                 return Some(format!("video\0{src}"));
             }
-            let state = &body["state"];
+            let state = parse(body.state);
             Some(head(&state.as_str().map(str::to_string).unwrap_or_else(|| state.to_string())))
         }
         // Embeddings and reranking keep nothing between requests.
@@ -88,10 +136,19 @@ fn prefix(path: &str, body: &Value) -> Option<String> {
     }
 }
 
-/// The messages up to and including the first from the user, as JSON.
-fn through_first_user(messages: &[Value]) -> Option<String> {
-    let end = messages.iter().position(|m| m["role"] == "user").map(|i| i + 1).unwrap_or(messages.len());
-    (end > 0).then(|| serde_json::to_string(&messages[..end]).unwrap_or_default())
+/// The messages up to and including the first from the user, as JSON. Only those are parsed.
+fn through_first_user(messages: &RawValue) -> Option<String> {
+    let list: Vec<&RawValue> = serde_json::from_str(messages.get()).ok()?;
+    let mut kept = Vec::new();
+    for m in list {
+        let v: Value = serde_json::from_str(m.get()).ok()?;
+        let user = v["role"] == "user";
+        kept.push(v);
+        if user {
+            break;
+        }
+    }
+    (!kept.is_empty()).then(|| serde_json::to_string(&kept).unwrap_or_default())
 }
 
 fn head(text: &str) -> String {
@@ -158,6 +215,25 @@ mod tests {
 
     fn chat(msgs: Value) -> Value {
         json!({ "model": "m", "messages": msgs })
+    }
+
+    /// `super::key` for a body given as a JSON value.
+    fn key(model: &str, path: &str, h: &HeaderMap, body: &Value) -> Option<u128> {
+        let text = body.to_string();
+        let head: Head = serde_json::from_str(&text).unwrap();
+        super::key(model, path, h, &head)
+    }
+
+    #[test]
+    fn the_head_reads_only_what_routing_needs() {
+        let body = r#"{"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}],
+            "video": {"clip": "c1"}, "tools": [{"type": "function"}], "model_extra": {"deep": [1, 2]}}"#;
+        let head: Head = serde_json::from_str(body).unwrap();
+        assert_eq!(head.model().as_deref(), Some("m"));
+        assert_eq!(head.clip().as_deref(), Some("c1"));
+        let odd: Head = serde_json::from_str(r#"{"model": 7}"#).unwrap();
+        assert_eq!(odd.model(), None, "a model that is not a string names no model");
+        assert!(serde_json::from_str::<Head>(r#""just text""#).is_err());
     }
 
     #[test]

@@ -127,7 +127,10 @@ A pod needs no inbound ports: the worker connects out to NATS. Use the
 RunPod's PyTorch template) plus the install script above. Set `CLUSFER_NATS_URL` and the NATS
 credentials, `CLUSFER_MODEL`, `CLUSFER_REGION=runpod`, and `CLUSFER_DATA_DIR` on the network
 volume (e.g. `/workspace/clusfer`) so vLLM and the weights survive a pod restart. Running
-`clusfer worker --install-only` once on that volume makes later starts quick.
+`clusfer worker --install-only` once on that volume makes later starts quick, and lets you check
+the install once: the managed vLLM install picks its PyTorch build for the CUDA driver it finds
+(`uv --torch-backend auto`), which can guess wrong in containers that put the driver somewhere
+unusual. If it does, point `CLUSFER_VLLM` at the `vllm` of an image you know works.
 
 ## Security
 
@@ -168,6 +171,7 @@ environment (the CLYOPS rule).
 | `CLUSFER_API_KEY` | gateway | Accept one key |
 | `CLUSFER_KEYS_FILE` | gateway | File of `key_id = sha256` lines; `clusfer keys add <id>` makes a key and its line |
 | `CLUSFER_MAX_BODY` | gateway | Largest request body (default 32 MiB) |
+| `CLUSFER_KEY_MAX_IN_FLIGHT` | gateway | Most requests one API key may have queued or running at once; more get 429 with `Retry-After: 1` (default 0: no limit) |
 | `CLUSFER_REQUEST_TIMEOUT` | gateway | Longest a request may queue and run (default `300s`) |
 | `CLUSFER_MAX_QUEUE_AGE` | gateway | 429 once a model's oldest waiting job is older than this (default `120s`) |
 | `CLUSFER_AFFINITY` | gateway | `on` (default) or `off`: send a conversation to the instance that has its prompt cached |
@@ -191,10 +195,11 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `replicas` | Instances of this model | GPUs ÷ `tp` (1 on CPU) |
 | `mem` | vLLM: share of each GPU's memory per instance | 0.90 split between the instances on a GPU |
 | `max-len` | Context length per request | llama.cpp 4096; vLLM the model's |
-| `args` | More engine arguments, e.g. `args="--enforce-eager"` | |
+| `args` | More engine arguments, e.g. `args="--enforce-eager"`. vLLM needs its tool-calling flags here for clients that send `tools` (e.g. `args="--enable-auto-tool-choice --tool-call-parser hermes"`, the parser depending on the model) | |
 | `url` | `external`: the engine's root URL | |
 | `health` | `external`: health URL, or `none` | `<url>/health` |
 | `lora` | A LoRA adapter served as its own model: `lora=name=source` (repeatable) | |
+| `alias` | More names for the model, each its own queue: `alias=ccr.qwen` (repeatable, or joined by `+`) | |
 | `endpoints` | What the model answers, joined by `+` (e.g. `endpoints=systemone`), for a server that rejects the probe requests. On llama.cpp, `embeddings` starts it with `--embeddings` and `rerank` with `--reranking` | probed |
 | `threads` | whisper.cpp: CPU threads per instance | the CPUs ÷ instances, at most 16 |
 
@@ -219,11 +224,19 @@ higher-rank adapters). llama.cpp takes a GGUF adapter as a file, a URL, or `org/
 Hugging Face, downloaded once into `<data-dir>/lora`; the worker tells llama.cpp on every request
 which adapter to apply (none for the model's own name).
 
+**Aliases.** A model can answer to more than one name, and the names need not be the same on
+every worker. With `--model qwen=Qwen/Qwen3-8B,alias=ccr.qwen` on your own machines and
+`--model qwen=Qwen/Qwen3-8B` on rented ones, `qwen` goes to any of them and `ccr.qwen` only to
+yours. Each name is its own queue and its own entry in `/v1/models`, sharing the instance's
+slots; the engine is always asked for the first name, so answers say `"model": "qwen"`.
+
 Before starting anything the worker checks that each instance's weights fit what it is given:
 the size of the chosen quant's `.gguf` files or the `.safetensors` files, from the Hugging Face
 listing (or a local file), against `tp × mem × GPU memory` for vLLM, the GPUs' memory for
 llama.cpp, or the machine's memory on CPU and Apple. Too big for its GPUs is a startup error;
-on CPU it is a warning (llama.cpp pages from disk), as is leaving under a tenth for the context.
+on CPU it is a warning (llama.cpp pages from disk), as is leaving under a tenth for the context
+(a quarter on vLLM, which also needs room for activations and CUDA graphs: tune `mem=` and
+`max-len=` if it runs out of memory at start).
 Offline, or for URLs, the check is skipped.
 
 The worker restarts an engine that exits (backoff up to a minute) and pulls only while its health
@@ -312,7 +325,9 @@ A `video.path` is read on the worker's machine. VideoJev ([arXiv 2610.18615](htt
 encodes a video once and answers later questions from that cache, and all the questions in one
 request in a single pass, so put a clip's questions in one request where you can. Its answers
 name the clip it encoded; later questions that name that `clip` go to the same instance, and wait
-for it when it is busy rather than move to one that has never seen the clip.
+for it when it is busy rather than move to one that has never seen the clip. Once the oldest question
+waiting in that instance's own queue is older than `CLUSFER_MAX_QUEUE_AGE`, more questions about
+its clips get 429, as a backed-up model queue does.
 
 ### Session affinity
 
@@ -479,8 +494,9 @@ What is left, roughly in order:
 3. **Load and resilience:** replay recorded traffic at 8 to 64 slots per model, measure
    throughput and latency, kill workers and a NATS node under load, and compare answer quality
    with a hosted provider.
-4. **Per-key limits:** quotas and concurrency limits per API key, before shared or commercial
-   workloads use one gateway.
+4. **Per-key limits:** a concurrency limit per API key is in (`CLUSFER_KEY_MAX_IN_FLIGHT`, the
+   same for every key); quotas and per-key settings come before shared or commercial workloads
+   use one gateway.
 
 ## License
 

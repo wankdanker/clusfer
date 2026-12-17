@@ -493,13 +493,16 @@ async fn stream_out(
         return Outcome::Retried;
     }
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + limits::PING_EVERY, limits::PING_EVERY);
-    let error = loop {
+    // A frame that cannot be published ends the stream at once: carrying on would leave a gap
+    // the gateway can only report as a broken stream, after reading on for nothing.
+    let lost = |e: async_nats::PublishError| Some(format!("could not publish a frame: {e}"));
+    let error = 'stream: loop {
         tokio::select! {
             next = tokio::time::timeout(limits::ENGINE_IDLE, chunks.next()) => match next {
                 Ok(Some(Ok(bytes))) => {
                     for piece in bytes.chunks(limits::MAX_FRAME) {
-                        if send(Frame::Data(bytes.slice_ref(piece)), &mut seq).await.is_err() {
-                            break;
+                        if let Err(e) = send(Frame::Data(bytes.slice_ref(piece)), &mut seq).await {
+                            break 'stream lost(e);
                         }
                     }
                     ping.reset();
@@ -509,7 +512,9 @@ async fn stream_out(
                 Err(_) => break Some(format!("the engine sent nothing for {}s", limits::ENGINE_IDLE.as_secs())),
             },
             _ = ping.tick() => {
-                let _ = send(Frame::Ping, &mut seq).await;
+                if let Err(e) = send(Frame::Ping, &mut seq).await {
+                    break 'stream lost(e);
+                }
             }
             _ = cancelled(&mut cancel, worker) => {
                 drop(chunks);

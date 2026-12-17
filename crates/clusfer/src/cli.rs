@@ -45,6 +45,7 @@ pub fn build() -> Cli {
     g.opt("CLUSFER_INSECURE_NO_AUTH", "insecure-no-auth", "", "flag", "Accept requests without a key (development only)").group("Gateway");
     g.opt("CLUSFER_REQUEST_TIMEOUT", "request-timeout", "", "300s", "Longest a request may queue and run").group("Gateway");
     g.opt("CLUSFER_MAX_QUEUE_AGE", "max-queue-age", "", "120s", "Answer 429 once a model's oldest waiting job is older than this").group("Gateway");
+    g.opt("CLUSFER_KEY_MAX_IN_FLIGHT", "key-max-in-flight", "", "0", "Most requests one API key may have queued or running at once; more get 429 (0: no limit)").rule("int:0-1000000").group("Gateway");
     g.opt("CLUSFER_MAX_BODY", "max-body", "", "33554432", "Largest request body in bytes (bodies over the NATS payload limit go through the JetStream object store)").rule("int:1024-67108864").group("Gateway");
     g.opt("CLUSFER_AFFINITY", "affinity", "", "on", "Send a conversation's requests to the instance that answered it last, where its prompt is cached").rule("choice:on,off").group("Gateway");
     g.opt("CLUSFER_AFFINITY_WAIT", "affinity-wait", "", "2s", "How long a request waits for that instance to take it before any instance may").group("Gateway");

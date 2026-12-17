@@ -117,6 +117,8 @@ pub struct Config {
     pub metrics_on_api: bool,
     /// A bearer token `/metrics` requires; none: open.
     pub metrics_token: Option<String>,
+    /// Most requests one API key may have queued or running at once; 0: no limit.
+    pub key_max_in_flight: usize,
 }
 
 impl Config {
@@ -134,6 +136,7 @@ impl Config {
             affinity_wait: Duration::from_secs(2),
             affinity_ttl: Duration::from_secs(1800),
             affinity_max: 100_000,
+            key_max_in_flight: 0,
             metrics_on_api: true,
             metrics_token: None,
         }
@@ -165,6 +168,8 @@ pub struct Gateway {
     bodies: Option<async_nats::jetstream::object_store::ObjectStore>,
     /// Bodies longer than this go through the object store.
     inline_limit: usize,
+    /// Requests each API key has queued or running.
+    per_key: Mutex<HashMap<String, usize>>,
 }
 
 impl Gateway {
@@ -239,6 +244,7 @@ impl Gateway {
             js,
             stream,
             pending,
+            per_key: Mutex::default(),
             metrics: Metrics::default(),
             queue_cache: Mutex::default(),
             observer,
@@ -375,6 +381,8 @@ struct Request {
     cancelled: std::collections::HashSet<String>,
     /// The conversation key, for affinity.
     affinity_key: Option<u128>,
+    /// Counted against its key's in-flight limit (and so released when it ends).
+    counted: bool,
     placement: Placement,
     /// A whole reply or a stream's end arrived.
     answered: bool,
@@ -466,6 +474,15 @@ impl Request {
 impl Drop for Request {
     fn drop(&mut self) {
         self.gw.metrics.leave(&self.model);
+        if self.counted {
+            let mut per_key = self.gw.per_key.lock().expect("per_key");
+            if let Some(n) = per_key.get_mut(&self.key_id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    per_key.remove(&self.key_id);
+                }
+            }
+        }
         self.gw.pending.lock().expect("pending").remove(&self.id);
         if let (Some(name), Some(store)) = (self.body_object.take(), self.gw.bodies.clone()) {
             tokio::spawn(async move { proto::bodies::delete(&store, &name).await });
@@ -612,23 +629,24 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
     let Some(key_id) = gw.cfg.auth.check(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
     };
-    // A JSON body, or a multipart form (audio uploads) whose `model` field is all the gateway
-    // reads; either way the body goes to the engine as it came.
+    // A JSON body, of which only the few fields routing needs are read (see `affinity::Head`),
+    // or a multipart form (audio uploads) whose `model` field is all the gateway reads; either
+    // way the body goes to the engine as it came.
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let value: serde_json::Value = if content_type.starts_with("multipart/form-data") {
+    let (model, head) = if content_type.starts_with("multipart/form-data") {
         match form_model(content_type, &body).await {
-            Ok(model) => serde_json::json!({ "model": model }),
+            Ok(model) => (Some(model), affinity::Head::default()),
             Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
         }
     } else {
-        match serde_json::from_slice(&body) {
-            Ok(v) => v,
+        match serde_json::from_slice::<affinity::Head>(&body) {
+            Ok(h) => (h.model(), h),
             Err(e) => {
                 return error(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("body is not JSON: {e}"));
             }
         }
     };
-    let Some(model) = value["model"].as_str().map(str::to_string) else {
+    let Some(model) = model else {
         return error(StatusCode::BAD_REQUEST, "invalid_request_error", "the body names no model");
     };
     if proto::validate_model(&model).is_err() {
@@ -662,7 +680,10 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
     }
 
     // Affinity: the instance that answered this conversation last, if it is still healthy.
-    let affinity_key = if gw.cfg.affinity { affinity::key(&model, uri.path(), &headers, &value) } else { None };
+    let affinity_key = if gw.cfg.affinity { affinity::key(&model, uri.path(), &headers, &head) } else { None };
+    // A System One request that names a clip can only be answered where that clip is cached
+    // (VideoJev's Cached inference), so it waits for its instance instead of moving on.
+    let needs_its_instance = uri.path() == "/v1/systemone" && head.clip().is_some();
     let pinned = affinity_key.and_then(|k| gw.affinity.get(k)).filter(|w| {
         instances.iter().any(|i| {
             registry::model_of(i) == Some(model.as_str())
@@ -675,6 +696,20 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         (Some(_), None) => Placement::New,
         (Some(_), Some(_)) => Placement::Pinned,
     };
+    // Such a request skips the shared queue, so its instance's own queue is the one to check.
+    if needs_its_instance
+        && let Some(w) = &pinned
+        && proto::queue::pinned_queue_info(&gw.stream, &model, w)
+            .await
+            .oldest_age
+            .is_some_and(|age| age > gw.cfg.max_queue_age)
+    {
+        gw.metrics.record(&key_id, &model, 429, None, started.elapsed());
+        let mut r =
+            error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "the queue for this clip's instance is full");
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        return r;
+    }
 
     let id = ulid::Ulid::new().to_string();
     let job = Job {
@@ -709,8 +744,29 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         placement,
         answered: false,
         recorded: false,
+        counted: false,
     };
     gw.metrics.enter(&req.model);
+    // Count it against its key: one key's batch job must not fill a model's queue for everyone.
+    {
+        let mut per_key = gw.per_key.lock().expect("per_key");
+        let n = per_key.entry(req.key_id.clone()).or_default();
+        if gw.cfg.key_max_in_flight > 0 && *n >= gw.cfg.key_max_in_flight {
+            drop(per_key);
+            // Nothing was queued: nothing to cancel, and the 429 is its record.
+            (req.recorded, req.answered) = (true, true);
+            gw.metrics.record(&req.key_id, &req.model, 429, None, req.started.elapsed());
+            let mut r = error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                &format!("this API key already has {} requests in flight", gw.cfg.key_max_in_flight),
+            );
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return r;
+        }
+        *n += 1;
+        req.counted = true;
+    }
 
     // A body too big for one message goes through the object store.
     if job.body.len() > gw.inline_limit {
@@ -747,9 +803,6 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
 
     // Wait a little past the deadline: a worker that dropped the job for lateness says so.
     let deadline = tokio::time::Instant::now() + gw.cfg.request_timeout + Duration::from_secs(2);
-    // A System One request that names a clip can only be answered where that clip is cached
-    // (VideoJev's Cached inference), so it waits for its instance instead of moving on.
-    let needs_its_instance = uri.path() == "/v1/systemone" && value["video"]["clip"].is_string();
     let mut move_at =
         (pinned.is_some() && !needs_its_instance).then(|| tokio::time::Instant::now() + gw.cfg.affinity_wait);
     let first = loop {

@@ -1,6 +1,8 @@
 //! A model's queue, as JetStream sees it.
 
-use crate::{consumer_name, header, job_subject, now_ms, republish, stream_config};
+use crate::{
+    consumer_name, header, job_subject, now_ms, pin_consumer_name, pin_subject, pin_token, republish, stream_config,
+};
 use async_nats::jetstream::{self, stream::Stream};
 use std::time::Duration;
 
@@ -27,9 +29,24 @@ mod millis {
     }
 }
 
-/// Read `model`'s queue from its consumer, and the age of its next undelivered job.
+/// Read `model`'s shared queue from its consumer, and the age of its next undelivered job.
+///
+/// The age is that of the oldest job no worker has taken. A job waiting to be delivered again
+/// (after a failure, or a worker that died with it) is not counted: it waits a few seconds, or
+/// the ack wait for a dead worker, and says little about how backed up the model is.
 pub async fn queue_info(stream: &Stream, model: &str) -> QueueInfo {
-    let Ok(info) = stream.consumer_info(consumer_name(model)).await else {
+    consumer_queue(stream, &consumer_name(model), &job_subject(model)).await
+}
+
+/// The same for one instance's own queue (`worker` is its full name, `host/model/n`): where
+/// a System One request about a clip waits for the instance that has it cached.
+pub async fn pinned_queue_info(stream: &Stream, model: &str, worker: &str) -> QueueInfo {
+    let pin = pin_token(worker);
+    consumer_queue(stream, &pin_consumer_name(model, &pin), &pin_subject(model, &pin)).await
+}
+
+async fn consumer_queue(stream: &Stream, consumer: &str, subject: &str) -> QueueInfo {
+    let Ok(info) = stream.consumer_info(consumer).await else {
         return QueueInfo::default();
     };
     let mut q = QueueInfo {
@@ -42,7 +59,7 @@ pub async fn queue_info(stream: &Stream, model: &str) -> QueueInfo {
         let next = stream
             .raw_message_builder()
             .sequence(info.delivered.stream_sequence + 1)
-            .next_by_subject(job_subject(model))
+            .next_by_subject(subject.to_string())
             .send()
             .await;
         q.oldest_age = match next {

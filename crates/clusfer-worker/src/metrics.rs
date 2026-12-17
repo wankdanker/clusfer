@@ -21,7 +21,7 @@ struct State {
     in_flight: BTreeMap<String, i64>,
     slots: BTreeMap<String, usize>,
     healthy: BTreeMap<String, bool>,
-    /// Engine restarts by process label (`tiny/0`).
+    /// Engine restarts by instance (`gpu-1/tiny/0`).
     restarts: BTreeMap<String, u64>,
     /// Each instance's engine root URL, for the pass-through.
     engines: BTreeMap<String, String>,
@@ -127,7 +127,7 @@ impl Metrics {
             out.push_str("# HELP clusfer_worker_engine_restarts_total Engine processes restarted after exiting.\n");
             out.push_str("# TYPE clusfer_worker_engine_restarts_total counter\n");
             for (l, n) in &s.restarts {
-                let _ = writeln!(out, "clusfer_worker_engine_restarts_total{{engine=\"{}\"}} {n}", esc(l));
+                let _ = writeln!(out, "clusfer_worker_engine_restarts_total{{instance=\"{}\"}} {n}", esc(l));
             }
             out
         })
@@ -211,7 +211,7 @@ mod tests {
         m.started("w/tiny/0");
         m.started("w/tiny/0");
         m.finished("w/tiny/0", "tiny", Outcome::Replied(200), Duration::from_millis(300));
-        m.restarted("tiny/0");
+        m.restarted("w/tiny/0");
         let t = m.render();
         for line in [
             r#"clusfer_worker_jobs_total{instance="w/tiny/0",model="tiny",result="2xx"} 1"#,
@@ -219,7 +219,7 @@ mod tests {
             r#"clusfer_worker_jobs_in_flight{instance="w/tiny/0"} 1"#,
             r#"clusfer_worker_slots{instance="w/tiny/0"} 4"#,
             r#"clusfer_worker_engine_healthy{instance="w/tiny/0"} 1"#,
-            r#"clusfer_worker_engine_restarts_total{engine="tiny/0"} 1"#,
+            r#"clusfer_worker_engine_restarts_total{instance="w/tiny/0"} 1"#,
         ] {
             assert!(t.contains(line), "missing {line}\n{t}");
         }

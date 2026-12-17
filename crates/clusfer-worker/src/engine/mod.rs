@@ -112,7 +112,10 @@ pub const MEM_DEFAULT: f64 = 0.90;
 /// Place every spec's instances on the hardware.
 pub fn plan(specs: &[ModelSpec], hw: &Hardware) -> Result<Vec<Plan>, String> {
     let mut names = std::collections::BTreeSet::new();
-    for n in specs.iter().flat_map(|s| std::iter::once(&s.name).chain(s.loras.iter().map(|l| &l.name))) {
+    for n in specs
+        .iter()
+        .flat_map(|s| std::iter::once(&s.name).chain(s.aliases.iter()).chain(s.loras.iter().map(|l| &l.name)))
+    {
         if !names.insert(n) {
             return Err(format!("the model name '{n}' is given twice"));
         }
@@ -399,7 +402,7 @@ pub fn start(
                         vllm::command(s, p, hw, programs.vllm.as_ref().ok_or("vLLM is not installed")?, port, settings)?
                     }
                 };
-                started.supervisors.push(tokio::spawn(process::supervise(spec, stop_engines.clone())));
+                started.supervisors.push(tokio::spawn(process::supervise(spec, worker.clone(), stop_engines.clone())));
                 let base = format!("http://127.0.0.1:{port}");
                 let health_url = format!("{base}/health");
                 let healthy = health::poll(health_url.clone(), HEALTH_EVERY, stop_health.clone());
@@ -452,6 +455,17 @@ pub fn start(
         };
         if p.kind == Kind::LlamaCpp && !s.loras.is_empty() {
             adapters.insert(p.model.clone(), scales(None));
+        }
+        // Aliases are more names for the model itself, each its own queue. The engine knows the
+        // model by its first name (vLLM refuses any other), so requests say that one.
+        for alias in &s.aliases {
+            infos.push(InstanceInfo { model: alias.clone(), ..base_info.clone() });
+            let mut fields = match adapters.get(&p.model) {
+                Some(serde_json::Value::Object(f)) => f.clone(),
+                _ => serde_json::Map::new(),
+            };
+            fields.insert("model".into(), p.model.clone().into());
+            adapters.insert(alias.clone(), fields.into());
         }
         for (i, l) in s.loras.iter().enumerate() {
             infos.push(InstanceInfo {
@@ -512,6 +526,55 @@ mod tests {
     fn cpu() -> Hardware {
         Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 8, mem_mib: 16384 }
     }
+    #[tokio::test]
+    async fn an_alias_is_its_own_queue_and_reaches_the_engine_by_the_first_name() {
+        crate::install_crypto();
+        // An OpenAI-style server that says which model each request named.
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|body: axum::body::Bytes| async move {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                axum::Json(serde_json::json!({"model": v["model"]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let specs = vec![parse(&format!("qwen,engine=external,url={url},slots=2,health=none,alias=ccr.qwen")).unwrap()];
+        let plans = plan(&specs, &cpu()).unwrap();
+        let settings = Settings {
+            data_dir: "/d".into(),
+            hf_home: "/d/hf".into(),
+            llama_server: None,
+            vllm: None,
+            whisper_server: None,
+            worker_name: "box".into(),
+        };
+        let stop = CancellationToken::new();
+        let started = start(&specs, &plans, &cpu(), &Programs::default(), &settings, &stop, &stop).unwrap();
+        let inst = &started.instances[0];
+        assert_eq!(inst.models, ["qwen", "ccr.qwen"]);
+        let names: Vec<_> = started.infos[0].iter().map(|i| (i.model.as_str(), i.base.as_deref())).collect();
+        assert_eq!(names, [("qwen", None), ("ccr.qwen", None)]);
+        for asked in ["qwen", "ccr.qwen"] {
+            let job = clusfer_proto::Job {
+                id: "j".into(),
+                model: asked.into(),
+                path: "/v1/chat/completions".into(),
+                reply_to: "r".into(),
+                deadline_ms: clusfer_proto::now_ms() + 10_000,
+                content_type: "application/json".into(),
+                key_id: String::new(),
+                body: bytes::Bytes::from(format!(r#"{{"model":"{asked}","messages":[]}}"#)),
+                body_ref: None,
+            };
+            let crate::Body::Whole(b) = inst.executor.run(&job).await.unwrap().body else { panic!("a stream") };
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&b).unwrap()["model"], "qwen", "asked {asked}");
+        }
+        assert!(plan(&[specs[0].clone(), parse("ccr.qwen,engine=external,url=x,slots=1").unwrap()], &cpu()).is_err());
+    }
+
     fn specs(list: &[&str]) -> Vec<ModelSpec> {
         list.iter().map(|s| parse(s).unwrap()).collect()
     }

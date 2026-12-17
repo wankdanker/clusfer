@@ -33,8 +33,9 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const STABLE: Duration = Duration::from_secs(300);
 
 /// Keep `spec` running until `stop` is cancelled, then stop it. Restarts after an exit with
-/// exponential backoff (1 s up to 60 s).
-pub async fn supervise(spec: Spec, stop: CancellationToken) {
+/// exponential backoff (1 s up to 60 s). `instance` labels its restarts in the metrics, as
+/// the pull loop labels the instance's jobs (`<worker>/<model>/<n>`).
+pub async fn supervise(spec: Spec, instance: String, stop: CancellationToken) {
     let mut backoff = Duration::from_secs(1);
     loop {
         if stop.is_cancelled() {
@@ -48,7 +49,7 @@ pub async fn supervise(spec: Spec, stop: CancellationToken) {
                     status = child.wait() => {
                         let status = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
                         tracing::warn!(instance = %spec.label, %status, "engine exited");
-                        crate::metrics::global().restarted(&spec.label);
+                        crate::metrics::global().restarted(&instance);
                     }
                     _ = stop.cancelled() => {
                         terminate(&mut child, &spec.label).await;
@@ -148,12 +149,15 @@ mod tests {
         let script = format!("echo run >> {}; sleep 0.2", count.display());
         let spec = Spec { label: "t/0".into(), program: "sh".into(), args: vec!["-c".into(), script], env: vec![] };
         let stop = CancellationToken::new();
-        let task = tokio::spawn(supervise(spec, stop.clone()));
+        let task = tokio::spawn(supervise(spec, "host/t/0".into(), stop.clone()));
         tokio::time::sleep(Duration::from_millis(1800)).await;
         stop.cancel();
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         let runs = std::fs::read_to_string(&count).unwrap().lines().count();
         assert!(runs >= 2, "expected a restart, got {runs} runs");
+        // Restarts carry the instance label the pull loop's metrics use.
+        let m = crate::metrics::global().render();
+        assert!(m.contains(r#"clusfer_worker_engine_restarts_total{instance="host/t/0"}"#), "{m}");
     }
 
     #[tokio::test]
@@ -163,7 +167,7 @@ mod tests {
         let script = format!("trap 'echo bye > {}; exit 0' TERM; while true; do sleep 0.05; done", marker.display());
         let spec = Spec { label: "t/0".into(), program: "sh".into(), args: vec!["-c".into(), script], env: vec![] };
         let stop = CancellationToken::new();
-        let task = tokio::spawn(supervise(spec, stop.clone()));
+        let task = tokio::spawn(supervise(spec, "host/t/1".into(), stop.clone()));
         tokio::time::sleep(Duration::from_millis(300)).await;
         stop.cancel();
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
