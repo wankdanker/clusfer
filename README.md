@@ -48,7 +48,7 @@ The packages install `/usr/bin/clusfer`, a `clusfer` user (added to the `video` 
 groups for GPU access), and two systemd units, neither started. Each reads its environment file:
 
 ```bash
-sudo apt install ./clusfer_0.1.0-1_amd64.deb     # or: sudo dnf install ./clusfer-0.1.0-1.x86_64.rpm
+sudo apt install ./clusfer_0.2.0-1_amd64.deb     # or: sudo dnf install ./clusfer-0.2.0-1.x86_64.rpm
 sudoedit /etc/clusfer/worker.env                 # CLUSFER_NATS_URL, CLUSFER_MODEL, ...
 sudo systemctl enable --now clusfer-worker       # or clusfer-gateway, with /etc/clusfer/gateway.env
 ```
