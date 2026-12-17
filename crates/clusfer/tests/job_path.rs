@@ -128,6 +128,9 @@ async fn stub(mode: Mode, name: &'static str) -> Stub {
     // vidx's VideoJev server: the answer names the clip this server encoded and caches.
     async fn systemone(State(s): State<S>, body: axum::body::Bytes) -> axum::response::Response {
         s.hits.fetch_add(1, Ordering::SeqCst);
+        if let Mode::Sleep(d) = s.mode {
+            tokio::time::sleep(d).await;
+        }
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let clip = match req["video"]["clip"].as_str() {
             Some(c) if !c.starts_with(s.name) => {
@@ -871,6 +874,53 @@ async fn a_request_pinned_to_a_busy_instance_moves_on() {
         2,
         "the first turn and the pinned one; the moved one did not run there"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_about_a_cached_clip_waits_for_its_busy_instance() {
+    setup();
+    let Some(server) = nats() else { return };
+    let slow = stub(Mode::Sleep(Duration::from_secs(1)), "slow").await;
+    let _s = worker(&server.url(), "jev", "slow/jev/0", &slow, 1, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "jev").await;
+    let gw = gateway(&server.url(), |c| c.affinity_wait = Duration::from_millis(300)).await;
+    wait_for_model(&gw, "jev").await;
+    let ask = |video: Value| {
+        let url = format!("{}/v1/systemone", gw.url);
+        async move {
+            let resp = reqwest::Client::new()
+                .post(url)
+                .bearer_auth(KEY)
+                .json(&json!({"model": "jev", "video": video,
+                    "questions": {"q": {"type": "noul", "instructions": "Is a point being played?"}}}))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let h = resp.headers().clone();
+            (status, h, resp.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let (_, _, first) = ask(json!({"path": "/data/a.ts"})).await;
+    let clip = first["clip"].as_str().unwrap().to_string();
+
+    let fast = stub(Mode::Ok, "fast").await;
+    let _f = worker(&server.url(), "jev", "fast/jev/0", &fast, 1, Duration::from_secs(30)).await;
+    for _ in 0..100 {
+        if gw.gw.model_summaries().get("jev").is_some_and(|s| s.healthy == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Two questions about the clip at once on a one-slot instance: the second waits there
+    // past the affinity wait instead of moving to an instance that has never seen the clip.
+    let (a, b) = tokio::join!(ask(json!({"clip": clip})), ask(json!({"clip": clip})));
+    for (status, h, body) in [a, b] {
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(header(&h, "x-clusfer-worker"), "slow/jev/0");
+        assert_eq!(header(&h, "x-clusfer-affinity"), "pinned");
+    }
+    assert_eq!(fast.hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -239,8 +239,11 @@ curl $GW/v1/systemone -H 'Authorization: Bearer dev-key' -d '{"model": "dec", "s
 A video System One server such as vidx's VideoJev service (`vidx-system1`) joins as an external
 engine. It needs a `video` in every request, so it would refuse the probe; declare the endpoint
 instead: `--model videojev,engine=external,url=http://127.0.0.1:8091,slots=4,endpoints=systemone`.
-A `video.path` is read on the worker's machine. Its answers name the clip it encoded and caches,
-and later questions that name that `clip` go to the same instance (see below).
+A `video.path` is read on the worker's machine. VideoJev ([arXiv 2610.18615](https://arxiv.org/abs/2610.18615))
+encodes a video once and answers later questions from that cache, and all the questions in one
+request in a single pass, so put a clip's questions in one request where you can. Its answers
+name the clip it encoded; later questions that name that `clip` go to the same instance, and wait
+for it when it is busy rather than move to one that has never seen the clip.
 
 ### Session affinity
 

@@ -705,7 +705,11 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
 
     // Wait a little past the deadline: a worker that dropped the job for lateness says so.
     let deadline = tokio::time::Instant::now() + gw.cfg.request_timeout + Duration::from_secs(2);
-    let mut move_at = pinned.is_some().then(|| tokio::time::Instant::now() + gw.cfg.affinity_wait);
+    // A System One request that names a clip can only be answered where that clip is cached
+    // (VideoJev's Cached inference), so it waits for its instance instead of moving on.
+    let needs_its_instance = uri.path() == "/v1/systemone" && value["video"]["clip"].is_string();
+    let mut move_at =
+        (pinned.is_some() && !needs_its_instance).then(|| tokio::time::Instant::now() + gw.cfg.affinity_wait);
     let first = loop {
         let wake = move_at.map_or(deadline, |m| m.min(deadline));
         match tokio::time::timeout_at(wake, rx.recv()).await {
