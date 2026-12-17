@@ -626,7 +626,7 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         );
     }
     let queue = gw.queue(&model).await;
-    if queue.oldest_age > gw.cfg.max_queue_age {
+    if queue.oldest_age.is_some_and(|age| age > gw.cfg.max_queue_age) {
         gw.metrics.record(&key_id, &model, 429, None, started.elapsed());
         let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "the queue for this model is full");
         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
@@ -859,7 +859,7 @@ async fn metrics_text(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Res
             slots: s.slots,
             waiting: q.waiting,
             running: q.running,
-            oldest_seconds: q.oldest_age.as_secs_f64(),
+            oldest_seconds: q.oldest_age.unwrap_or_default().as_secs_f64(),
         });
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], gw.metrics.render_with(&models)).into_response()

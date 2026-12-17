@@ -1,1 +1,6 @@
 /target
+# Secrets made for the production compose: never commit them.
+/deploy/docker/production/.env
+/deploy/docker/production/tls/
+/deploy/docker/production/keys/
+*.key

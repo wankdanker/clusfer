@@ -4,7 +4,10 @@
 # docs/security.md explains each choice. Before the first start:
 #
 #   cp env.example .env            # then fill in the passwords and the domain
-#   mkdir -p tls keys              # tls/: ca.crt, server.crt, server.key (see docs/security.md)
+#   mkdir -p tls keys              # tls/: ca.crt, server.crt, server.key (see docs/security.md);
+#                                  # keep ca.key elsewhere, offline
+#
+# .env, tls/ and keys/ are git-ignored; keep them out of version control.
 #   clusfer keys add my-app        # put its line in keys/keys.txt; give the key to the app
 #   docker compose up -d
 #
@@ -12,7 +15,9 @@
 # drop that line if every worker runs on this host.
 
 x-clusfer: &clusfer
-  image: ${CLUSFER_IMAGE:-ghcr.io/wankdanker/clusfer:latest}
+  # A released version, not :latest. For byte-for-byte repeatable deploys pin the digest:
+  # CLUSFER_IMAGE=ghcr.io/wankdanker/clusfer:0.2.0@sha256:<digest from the release page>
+  image: ${CLUSFER_IMAGE:-ghcr.io/wankdanker/clusfer:0.2.0}
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]

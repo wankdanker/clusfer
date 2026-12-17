@@ -64,30 +64,34 @@ fn nats_bin() -> Option<PathBuf> {
     found
 }
 
-/// A `nats-server` started from a config file, killed on drop.
+/// A `nats-server` started from a config file, killed on drop. Its log goes to a file.
 struct Nats {
     child: Child,
     port: u16,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Nats {
     /// Start with `extra` config (auth, TLS) added to a JetStream config on a free port.
     fn start(bin: &Path, extra: &str) -> Nats {
+        Nats::with_config(bin, &[], |port, dir| {
+            format!("listen: 127.0.0.1:{port}\njetstream {{ store_dir: \"{}\" }}\n{extra}\n", dir.join("js").display())
+        })
+    }
+
+    /// Start with the config `make(port, dir)` returns, and `env` for its `$VARIABLES`.
+    fn with_config(bin: &Path, env: &[(&str, &str)], make: impl FnOnce(u16, &Path) -> String) -> Nats {
         let dir = tempfile::tempdir().unwrap();
         let port = free_port();
         let conf = dir.path().join("nats.conf");
-        let store = dir.path().join("js");
-        std::fs::write(
-            &conf,
-            format!("listen: 127.0.0.1:{port}\njetstream {{ store_dir: \"{}\" }}\n{extra}\n", store.display()),
-        )
-        .unwrap();
+        std::fs::write(&conf, make(port, dir.path())).unwrap();
+        let log = std::fs::File::create(dir.path().join("nats.log")).unwrap();
         let child = Command::new(bin)
             .arg("-c")
             .arg(&conf)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(log)
             .spawn()
             .expect("spawn nats-server");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -95,7 +99,11 @@ impl Nats {
             assert!(Instant::now() < deadline, "nats-server did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        Nats { child, port, _dir: dir }
+        Nats { child, port, dir }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("nats.log")).unwrap_or_default()
     }
 
     fn url(&self) -> String {
@@ -410,10 +418,15 @@ fn nats_mutual_tls() {
     ));
 }
 
-/// A tiny OpenAI-style engine for the worker to run as `engine=external`.
-async fn engine() -> String {
+/// A tiny OpenAI-style engine for the worker to run as `engine=external`, taking `delay`
+/// per answer.
+async fn engine(delay: Duration) -> String {
     use axum::routing::{get, post};
-    async fn chat(body: axum::body::Bytes) -> axum::Json<Value> {
+    async fn chat(
+        axum::extract::State(delay): axum::extract::State<Duration>,
+        body: axum::body::Bytes,
+    ) -> axum::Json<Value> {
+        tokio::time::sleep(delay).await;
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         axum::Json(json!({
             "object": "chat.completion",
@@ -422,7 +435,11 @@ async fn engine() -> String {
             "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
         }))
     }
-    let app = axum::Router::new().route("/v1/chat/completions", post(chat)).route("/health", get(|| async { "ok" }));
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .route("/health", get(|| async { "ok" }))
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(delay);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -455,7 +472,7 @@ async fn a_gateway_and_a_worker_serve_a_request() {
     let Some(bin) = nats_bin() else { return };
     let nats = Nats::start(&bin, "");
     let url = nats.url();
-    let engine = engine().await;
+    let engine = engine(Duration::ZERO).await;
     let data = tempfile::tempdir().unwrap();
     let (api, gw_metrics, w_metrics) = (free_port(), free_port(), free_port());
     let (api_addr, gm_addr, wm_addr) =
@@ -581,4 +598,130 @@ async fn a_gateway_and_a_worker_serve_a_request() {
     let (status, log) = gateway.terminate();
     assert!(status.success(), "gateway exit {status}: {log}");
     assert!(log.contains("\"serving the OpenAI API\""), "JSON logs: {log}");
+}
+
+/// `deploy/docker/production/nats.conf` as shipped (TLS, a user per role, narrow
+/// permissions), with only its paths and port changed: a worker, a gateway and
+/// `clusfer status` work under their users, the queue-age 429 works, large bodies go through
+/// the object store, and NATS logs no permission violation.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_nats_permissions() {
+    clusfer_worker::install_crypto();
+    let Some(bin) = nats_bin() else { return };
+    let Some(certs) = Certs::make() else { return };
+    let shipped = include_str!("../../../deploy/docker/production/nats.conf");
+    let tls_dir = format!("{}/", certs.dir.path().display());
+    let nats = Nats::with_config(
+        &bin,
+        &[("GATEWAY_PASSWORD", "gpw"), ("WORKER_PASSWORD", "wpw"), ("OBSERVER_PASSWORD", "opw")],
+        |port, dir| {
+            let mut conf = shipped.to_string();
+            for (from, to) in [
+                ("port: 4222", format!("port: {port}\nhost: 127.0.0.1")),
+                ("http: 127.0.0.1:8222", String::new()),
+                ("store_dir: /data", format!("store_dir: \"{}\"", dir.join("js").display())),
+                ("/etc/nats/tls/", tls_dir.clone()),
+            ] {
+                assert!(conf.contains(from), "nats.conf no longer has '{from}'");
+                conf = conf.replace(from, &to);
+            }
+            conf
+        },
+    );
+    let url = format!("tls://127.0.0.1:{}", nats.port);
+    let ca = certs.path("ca.crt");
+    let as_user = |user: &'static str, pw: &'static str| {
+        vec![
+            "--nats-url".to_string(),
+            url.clone(),
+            "--nats-user".into(),
+            user.into(),
+            "--nats-password".into(),
+            pw.into(),
+            "--nats-tls-ca".into(),
+            ca.clone(),
+        ]
+    };
+
+    // Each answer takes 3 s and the worker has one slot, so requests queue up.
+    let engine = engine(Duration::from_secs(3)).await;
+    let data = tempfile::tempdir().unwrap();
+    let model = format!("slow,engine=external,url={engine},slots=1,endpoints=chat");
+    let mut args: Vec<String> = ["worker", "--model", &model, "--name", "w", "--accel", "cpu", "--drain-timeout", "1s"]
+        .map(String::from)
+        .to_vec();
+    args.extend(["--data-dir".into(), data.path().display().to_string()]);
+    args.extend(as_user("worker", "wpw"));
+    let worker = Proc::spawn(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+
+    let api = format!("127.0.0.1:{}", free_port());
+    let mut args: Vec<String> =
+        ["gateway", "--api-key", "k", "--max-queue-age", "1s", "--affinity", "off", "--listen", &api]
+            .map(String::from)
+            .to_vec();
+    args.extend(as_user("gateway", "gpw"));
+    let gateway = Proc::spawn(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+
+    let base = format!("http://{api}");
+    let http = reqwest::Client::new();
+    wait_until("the model to be listed", || {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let Ok(r) = http.get(format!("{base}/v1/models")).bearer_auth("k").send().await else { return false };
+            r.json::<Value>()
+                .await
+                .is_ok_and(|v| v["data"].as_array().is_some_and(|d| d.iter().any(|m| m["id"] == "slow")))
+        }
+    })
+    .await;
+    let send = |content: String| {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            http.post(format!("{base}/v1/chat/completions"))
+                .bearer_auth("k")
+                .json(&json!({"model": "slow", "messages": [{"role": "user", "content": content}]}))
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .map(|r| r.status().as_u16())
+                .unwrap_or(0)
+        }
+    };
+    // The first answer proves the worker's pull loop is running.
+    assert_eq!(send("first".into()).await, 200);
+
+    // Fill the queue, then ask again once its oldest job has waited over a second.
+    let queued: Vec<_> = (0..3).map(|i| tokio::spawn(send(format!("queued {i}")))).collect();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut got = 0;
+    for _ in 0..20 {
+        got = send("one more".into()).await;
+        if got == 429 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(got, 429, "a backed-up queue must answer 429 under the production permissions");
+    for q in queued {
+        assert_eq!(q.await.unwrap(), 200);
+    }
+
+    // A body over max_payload (8 MB) goes through the object store.
+    assert_eq!(send("x".repeat(9 * 1024 * 1024)).await, 200);
+
+    // `clusfer status` as the observer.
+    let mut args = vec!["status".to_string()];
+    args.extend(as_user("observer", "opw"));
+    let o = run(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).lines().any(|l| l.starts_with("slow") && l.contains("1/1")), "{}", stdout(&o));
+
+    let (status, log) = worker.terminate();
+    assert!(status.success(), "worker: {log}");
+    let (status, log) = gateway.terminate();
+    assert!(status.success(), "gateway: {log}");
+    assert!(!log.contains("queue age is unknown"), "{log}");
+    let nats_log = nats.log();
+    assert!(!nats_log.contains("Violation"), "permission violations:\n{nats_log}");
 }

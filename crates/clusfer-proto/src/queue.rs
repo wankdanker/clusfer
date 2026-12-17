@@ -12,14 +12,18 @@ pub struct QueueInfo {
     pub waiting: u64,
     /// Jobs handed to a worker and not yet acknowledged.
     pub running: u64,
-    /// How long the oldest waiting job has waited (from its ULID job id).
+    /// How long the oldest waiting job has waited (from its ULID job id); `None` when it
+    /// could not be read (the NATS user may not get messages from `JOBS`).
     #[serde(with = "millis")]
-    pub oldest_age: Duration,
+    pub oldest_age: Option<Duration>,
 }
 
 mod millis {
-    pub fn serialize<S: serde::Serializer>(d: &std::time::Duration, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_u64(d.as_millis() as u64)
+    pub fn serialize<S: serde::Serializer>(d: &Option<std::time::Duration>, s: S) -> Result<S::Ok, S::Error> {
+        match d {
+            Some(d) => s.serialize_u64(d.as_millis() as u64),
+            None => s.serialize_none(),
+        }
     }
 }
 
@@ -32,7 +36,7 @@ pub async fn queue_info(stream: &Stream, model: &str) -> QueueInfo {
         exists: true,
         waiting: info.num_pending,
         running: info.num_ack_pending as u64,
-        oldest_age: Duration::ZERO,
+        oldest_age: Some(Duration::ZERO),
     };
     if q.waiting > 0 {
         let next = stream
@@ -41,12 +45,22 @@ pub async fn queue_info(stream: &Stream, model: &str) -> QueueInfo {
             .next_by_subject(job_subject(model))
             .send()
             .await;
-        q.oldest_age = next
-            .ok()
-            .and_then(|m| m.headers.get(header::JOB_ID).map(|v| v.as_str().to_string()))
-            .and_then(|id| ulid::Ulid::from_string(&id).ok())
-            .map(|u| Duration::from_millis(now_ms().saturating_sub(u.timestamp_ms())))
-            .unwrap_or(Duration::ZERO);
+        q.oldest_age = match next {
+            Ok(m) => m
+                .headers
+                .get(header::JOB_ID)
+                .and_then(|id| ulid::Ulid::from_string(id.as_str()).ok())
+                .map(|u| Duration::from_millis(now_ms().saturating_sub(u.timestamp_ms()))),
+            Err(e) => {
+                // Once per process: a missing permission would otherwise log on every request.
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "cannot read the oldest waiting job, so queue age is unknown \
+                        (the gateway's NATS user needs $JS.API.STREAM.MSG.GET.JOBS)");
+                }
+                None
+            }
+        };
     }
     q
 }

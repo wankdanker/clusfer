@@ -94,7 +94,11 @@ pub fn render(
             m.context_length.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
             q.waiting.to_string(),
             q.running.to_string(),
-            if q.waiting == 0 { "-".into() } else { format!("{}s", q.oldest_age.as_secs()) },
+            match (q.waiting, q.oldest_age) {
+                (0, _) => "-".into(),
+                (_, Some(age)) => format!("{}s", age.as_secs()),
+                (_, None) => "?".into(),
+            },
             set(&m.endpoints),
             set(&m.features),
         ]);
@@ -208,7 +212,7 @@ mod tests {
         let mut queues = BTreeMap::new();
         queues.insert(
             "qwen".to_string(),
-            QueueInfo { exists: true, waiting: 3, running: 2, oldest_age: Duration::from_secs(12) },
+            QueueInfo { exists: true, waiting: 3, running: 2, oldest_age: Some(Duration::from_secs(12)) },
         );
         let out = render(&models, &queues, &instances);
         let lines: Vec<&str> = out.lines().collect();

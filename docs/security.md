@@ -69,20 +69,31 @@ printf 'subjectAltName=DNS:nats,DNS:nats.example.com\n' > san.ext
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -extfile san.ext -out server.crt
 ```
 
+Make them outside the deployment directory and copy only `ca.crt`, `server.crt` and
+`server.key` into `tls/`. Keep `ca.key` offline: whoever holds it can mint certificates every
+client trusts (and, with `verify: true`, client certificates the server accepts). The
+repository's `.gitignore` and `.dockerignore` leave out the production `.env`, `tls/` and
+`keys/`, but don't rely on that alone.
+
 **Permissions.** `nats.conf` lets each user publish only to the subjects it uses, and lists
 JetStream's API stream by stream (`JOBS`, the object store `OBJ_bodies`, the registry's
 `KV_LICTOR_*` buckets), so no clusfer user can create, change or delete any other stream:
 
 | User | Publishes | Subscribes |
 |---|---|---|
-| `gateway` | `jobs.>`, `cancel.>`, and the JetStream API for `JOBS`, `OBJ_bodies` and the registry | `replies.>`, `_INBOX.>` |
+| `gateway` | `jobs.>`, `cancel.>`, and the JetStream API for `JOBS` (including reading the oldest waiting job, for the queue-age 429), `OBJ_bodies` and the registry | `replies.>`, `_INBOX.>` |
 | `worker` | `replies.>`, acks on `JOBS`, consumers on `JOBS`, the object store and the registry | `notify.jobs.>`, `cancel.>`, `_INBOX.>` |
-| `observer` | Read-only JetStream API for `JOBS` and the registry | `_INBOX.>` |
+| `observer` | Queue sizes on `JOBS` and the registry, read-only; no job contents (so `clusfer status` shows `?` for the oldest job's age) | `_INBOX.>` |
 
-These lists were checked against a running cluster (chat, streaming, affinity, System One,
-bodies through the object store, cancellation, `clusfer status`) with no permission violations.
+A test in CI (`production_nats_permissions` in `crates/clusfer/tests/cli.rs`) runs this
+`nats.conf` with TLS and checks that a gateway, a worker and `clusfer status` work under these
+users with no permission violations, including the 429 for a backed-up queue. If the gateway
+cannot read the oldest job it logs a warning and stops answering 429 for queue age.
 If you change `CLUSFER_REGISTRY_BUCKETS`, rename `LICTOR_` in the config to match. If NATS also
 serves other applications, give clusfer its own account so their subjects never meet.
+Registry namespaces (`CLUSFER_REGISTRY_NAMESPACE`) separate service discovery only: they are
+not a security boundary. Use separate NATS accounts or clusters when workloads must be isolated
+from each other.
 
 **At rest.** Queued jobs and large bodies are stored by JetStream (jobs until answered, at most
 10 minutes; bodies are deleted after use and expire after 15 minutes). To encrypt the store,
@@ -105,8 +116,9 @@ add `cipher: chachapoly` and `key: $JS_KEY` to the `jetstream` block.
 - Use a keys file (`CLUSFER_KEYS_FILE`): one `key_id = sha256` line per client, made with
   `clusfer keys add <id>`. The file holds hashes only; the key is printed once. The key id
   appears in metrics and usage logs, so name keys after clients.
-- Rotate by adding the new key's line, moving the client to it, removing the old line, and
-  restarting the gateway (the file is read at start).
+- The file is read at start, so rotating a key takes two restarts (or rolling restarts of
+  the gateway replicas): add the new key's line and restart; move the client to the new key;
+  remove the old line and restart again.
 - `CLUSFER_API_KEY` (one key) is for testing; `CLUSFER_INSECURE_NO_AUTH` is for development
   only and must never be set on a reachable gateway.
 - There are no per-key quotas or concurrency limits yet: one client can use all the capacity

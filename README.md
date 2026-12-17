@@ -149,7 +149,7 @@ environment (the CLYOPS rule).
 | `CLUSFER_NATS_CREDS`, `CLUSFER_NATS_NKEY` | both | A `.creds` file, or an NKey seed file |
 | `CLUSFER_NATS_TLS_CA`, `_TLS_CERT`, `_TLS_KEY`, `_TLS_REQUIRED` | both | TLS and mutual TLS |
 | `CLUSFER_STREAM_REPLICAS` | both | Replicas of the `JOBS` stream and registry buckets when created (3 in a NATS cluster) |
-| `CLUSFER_REGISTRY_NAMESPACE` | both | Lictor namespace (default `clusfer`); give clusters that share a NATS their own |
+| `CLUSFER_REGISTRY_NAMESPACE` | both | Lictor namespace (default `clusfer`); give clusters that share a NATS their own. It separates service discovery, not security: use separate NATS accounts or clusters to isolate workloads |
 | `CLUSFER_REGISTRY_BUCKETS` | both | Lictor bucket prefix (default `LICTOR`, shared with a Lictor deployment) |
 | `CLUSFER_MODEL` | worker | Models to serve, `;`-separated (or repeat `--model`) |
 | `CLUSFER_WORKER_NAME` | worker | Name in replies and the registry (default: host name); give each worker on one machine its own |

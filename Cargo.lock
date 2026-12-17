@@ -274,6 +274,7 @@ dependencies = [
  "serde",
  "thiserror",
  "tokio",
+ "tracing",
  "ulid",
 ]
 

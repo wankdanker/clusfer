@@ -1,2 +1,7 @@
 target
 .git
+deploy/docker/production/.env
+deploy/docker/production/tls
+deploy/docker/production/keys
+**/*.key
+**/.env
