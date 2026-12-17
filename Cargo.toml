@@ -13,6 +13,8 @@ publish = false
 homepage = "https://github.com/wankdanker/clusfer"
 
 [workspace.dependencies]
+base64 = "0.22"
+ring = "0.17"
 clusfer-proto = { path = "crates/clusfer-proto" }
 clusfer-worker = { path = "crates/clusfer-worker" }
 clusfer-gateway = { path = "crates/clusfer-gateway" }

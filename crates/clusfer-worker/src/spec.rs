@@ -9,6 +9,10 @@
 //! instead of probing for it, for a server that rejects the probe requests.
 //! `alias=name` (repeatable, or several joined by `+`) serves the model under more names, so
 //! some workers can be addressed apart from the rest: `qwen=...,alias=ccr.qwen`.
+//! `engine=remote` forwards to an OpenAI-compatible API elsewhere (OpenRouter, Vertex AI,
+//! LiteLLM): its source is the model's name there, and `header=Name=value` (repeatable) adds
+//! request headers. Secrets never go in a spec: `key-env=VAR` and `key-file=PATH` name where
+//! the key is, and `auth=google` uses Google's application default credentials.
 
 use std::collections::BTreeMap;
 
@@ -28,6 +32,13 @@ pub const KEYS: &[&str] = &[
     "alias",
     "endpoints",
     "threads",
+    "header",
+    "key-env",
+    "key-file",
+    "auth",
+    "allow-env",
+    "tier",
+    "overflow-after",
 ];
 
 /// A LoRA adapter served on top of a model, under its own public name.
@@ -49,6 +60,8 @@ pub struct ModelSpec {
     pub loras: Vec<Lora>,
     /// More public names for the model itself (not its adapters).
     pub aliases: Vec<String>,
+    /// `engine=remote`: request headers, `(name, value template)`.
+    pub headers: Vec<(String, String)>,
 }
 
 impl ModelSpec {
@@ -100,6 +113,7 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
     let mut options: BTreeMap<String, String> = BTreeMap::new();
     let mut loras: Vec<Lora> = Vec::new();
     let mut aliases: Vec<String> = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut last = String::new();
     for part in parts {
         // `gpus=0,1`: a bare number after gpus= continues its list.
@@ -129,6 +143,24 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
             last = k.to_string();
             continue;
         }
+        if k == "header" {
+            let (n, val) = v
+                .split_once('=')
+                .map(|(n, v)| (n.trim(), v.trim()))
+                .filter(|(n, _)| !n.is_empty())
+                .ok_or_else(|| format!("--model '{spec}': header= takes Name=value, got '{v}'"))?;
+            if !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Err(format!("--model '{spec}': '{n}' is not a header name"));
+            }
+            if n.eq_ignore_ascii_case("authorization") {
+                return Err(format!(
+                    "--model '{spec}': the key goes in key-env= or key-file=, not in a header= on the command line"
+                ));
+            }
+            headers.push((n.to_string(), val.to_string()));
+            last = k.to_string();
+            continue;
+        }
         if k == "alias" {
             for a in v.split('+').map(str::trim) {
                 clusfer_proto::validate_model(a).map_err(|e| format!("--model '{spec}': alias {e}"))?;
@@ -145,7 +177,7 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
         }
         last = k.to_string();
     }
-    Ok(ModelSpec { name, source, options, loras, aliases })
+    Ok(ModelSpec { name, source, options, loras, aliases, headers })
 }
 
 /// Split on commas outside double quotes, removing the quotes.
@@ -177,6 +209,17 @@ mod tests {
         assert_eq!(s.endpoints().unwrap().unwrap().len(), 2);
         assert!(parse("x,endpoints=talk").unwrap().endpoints().unwrap_err().contains("not one of"));
         assert_eq!(parse("x").unwrap().endpoints().unwrap(), None);
+    }
+
+    #[test]
+    fn remote_headers() {
+        let s =
+            parse("q=qwen/qwen3,engine=remote,url=https://x/v1,header=X-Title=VidX,header=HTTP-Referer=https://vidx")
+                .unwrap();
+        assert_eq!(s.headers, [("X-Title".into(), "VidX".into()), ("HTTP-Referer".into(), "https://vidx".into())]);
+        assert!(parse("q,header=Authorization=Bearer x").unwrap_err().contains("key-env"));
+        assert!(parse("q,header=bad name=x").is_err());
+        assert!(parse("q,header==x").is_err());
     }
 
     #[test]

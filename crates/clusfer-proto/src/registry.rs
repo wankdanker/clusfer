@@ -51,6 +51,9 @@ pub mod meta {
     pub const WORKER: &str = "worker";
     /// clusfer version of the worker.
     pub const VERSION: &str = "clusfer_version";
+    /// `overflow` for an instance that takes a model's jobs only when its other instances
+    /// cannot keep up (a paid remote API behind owned hardware); absent otherwise.
+    pub const TIER: &str = "tier";
 }
 
 /// API endpoints the gateway routes, by the name the registry uses for them.

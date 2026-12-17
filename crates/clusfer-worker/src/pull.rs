@@ -7,6 +7,7 @@
 //! job on one of its subjects.
 
 use crate::executor::{Body, ExecError, Executor};
+use crate::overflow::Gate;
 use async_nats::jetstream::{self, AckKind, consumer::PullConsumer, stream::Stream};
 use clusfer_proto::{self as proto, Frame, Job, Reply, limits};
 use futures::{FutureExt, StreamExt};
@@ -31,6 +32,9 @@ pub struct Instance {
     pub executor: Arc<dyn Executor>,
     /// `true` while the engine passes its health check.
     pub healthy: watch::Receiver<bool>,
+    /// When set, jobs are taken from a shared queue only while it is open
+    /// ([`crate::overflow`]). Pinned queues are not gated.
+    pub gate: Option<Arc<dyn Gate>>,
 }
 
 /// Settings shared by every instance on a worker.
@@ -247,13 +251,30 @@ pub async fn run(
         // Shared queues in turn, so one busy model name does not starve another.
         rotate = rotate.wrapping_add(1);
         let n = shared.len();
+        let mut held = false;
         for i in 0..n {
             if jobs.len() >= free {
                 break;
             }
-            shared[(rotate + i) % n].take(&stream, free - jobs.len(), &mut jobs).await;
+            let k = (rotate + i) % n;
+            if let Some(gate) = &instance.gate
+                && !gate.open(&stream, &instance.models[k]).await
+            {
+                held = true;
+                continue;
+            }
+            shared[k].take(&stream, free - jobs.len(), &mut jobs).await;
         }
 
+        if jobs.is_empty() && held {
+            // A closed gate opens with time (jobs age), not with a new job: look again at the
+            // next sweep instead of at every notification.
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(opts.idle_sweep) => {}
+            }
+            continue;
+        }
         if jobs.is_empty() {
             tokio::select! {
                 _ = shutdown.cancelled() => break,

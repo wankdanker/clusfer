@@ -77,6 +77,11 @@ pub struct HttpEngine {
     adapters: HashMap<String, serde_json::Value>,
     /// whisper.cpp serves one path: translations go there with `translate=true` in the form.
     translate_at: Option<String>,
+    /// Headers sent with every request (a remote's extra headers).
+    headers: Vec<(String, String)>,
+    /// `base` already ends in the API version (`https://openrouter.ai/api/v1`): drop the
+    /// job path's leading `/v1`.
+    api_base: bool,
 }
 
 impl HttpEngine {
@@ -92,6 +97,8 @@ impl HttpEngine {
             client,
             adapters: HashMap::new(),
             translate_at: None,
+            headers: Vec::new(),
+            api_base: false,
         }
     }
 
@@ -106,6 +113,28 @@ impl HttpEngine {
     pub fn with_translate_at(mut self, path: impl Into<String>) -> Self {
         self.translate_at = Some(path.into());
         self
+    }
+
+    /// Send these headers with every request.
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// `base` is an API root that includes the version, such as `https://openrouter.ai/api/v1`:
+    /// a job for `/v1/chat/completions` goes to `{base}/chat/completions`.
+    pub fn api_base(mut self) -> Self {
+        self.api_base = true;
+        self
+    }
+
+    /// The URL for a job's path.
+    fn url(&self, path: &str) -> String {
+        let path = match path.strip_prefix("/v1") {
+            Some(rest) if self.api_base && (rest.is_empty() || rest.starts_with('/')) => rest,
+            _ => path,
+        };
+        format!("{}{path}", self.base)
     }
 
     /// Where to send a job, and its body.
@@ -153,12 +182,24 @@ impl HttpEngine {
 
 impl Executor for HttpEngine {
     fn run<'a>(&'a self, job: &'a Job) -> BoxFuture<'a, Result<Response, ExecError>> {
-        Box::pin(async move {
+        Box::pin(self.run_with(job, None))
+    }
+}
+
+impl HttpEngine {
+    /// Run a job, sending `authorization` as its `Authorization` header if given.
+    pub async fn run_with(&self, job: &Job, authorization: Option<&str>) -> Result<Response, ExecError> {
+        {
             let timeout = job.remaining().ok_or(ExecError::Deadline)?;
             let started = Instant::now();
             let (path, body) = self.request(job);
-            let req =
-                self.client.post(format!("{}{path}", self.base)).header("content-type", &job.content_type).body(body);
+            let mut req = self.client.post(self.url(&path)).header("content-type", &job.content_type).body(body);
+            for (name, value) in &self.headers {
+                req = req.header(name, value);
+            }
+            if let Some(auth) = authorization {
+                req = req.header("authorization", auth);
+            }
             // The deadline covers waiting for the engine to answer. A whole body must also
             // arrive by then; a stream, once started, runs as long as the engine keeps sending.
             let resp = match tokio::time::timeout(timeout, req.send()).await {
@@ -183,7 +224,7 @@ impl Executor for HttpEngine {
                 }
             };
             Ok(Response { status, content_type, body, started })
-        })
+        }
     }
 }
 
@@ -224,6 +265,15 @@ mod tests {
         assert_eq!(body(&job("", r#"{"model":"sql"}"#))["lora"][0]["scale"], 1.0);
         let other = job("other", r#"{"model":"other"}"#);
         assert_eq!(e.body(&other), other.body, "a name without fields passes untouched");
+    }
+
+    #[test]
+    fn an_api_base_takes_the_place_of_v1() {
+        let local = HttpEngine::new("http://127.0.0.1:8000/");
+        assert_eq!(local.url("/v1/chat/completions"), "http://127.0.0.1:8000/v1/chat/completions");
+        let remote = HttpEngine::new("https://openrouter.ai/api/v1").api_base();
+        assert_eq!(remote.url("/v1/chat/completions"), "https://openrouter.ai/api/v1/chat/completions");
+        assert_eq!(remote.url("/v1x/y"), "https://openrouter.ai/api/v1/v1x/y");
     }
 
     #[test]

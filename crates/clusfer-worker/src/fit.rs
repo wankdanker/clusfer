@@ -174,7 +174,7 @@ pub async fn check(specs: &[ModelSpec], plans: &[Plan], hw: &Hardware) -> Result
 pub async fn check_at(endpoint: &str, specs: &[ModelSpec], plans: &[Plan], hw: &Hardware) -> Result<(), String> {
     let mut sizes = std::collections::HashMap::new();
     let mut errors = Vec::new();
-    for p in plans.iter().filter(|p| p.kind != Kind::External) {
+    for p in plans.iter().filter(|p| !matches!(p.kind, Kind::External | Kind::Remote)) {
         let Some(source) = specs[p.spec].source.as_deref() else { continue };
         let key = (source.to_string(), p.kind == Kind::LlamaCpp);
         if !sizes.contains_key(&key) {

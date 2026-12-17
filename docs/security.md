@@ -141,6 +141,22 @@ Set `CLUSFER_METRICS_TOKEN` on gateways and workers to require `Authorization: B
 A worker's `/engines/<instance>/metrics` passes through its engine's metrics under the same
 token.
 
+## Remote APIs
+
+A worker with `engine=remote` sends prompts to a provider outside your network: check that the
+provider's terms (retention, training on inputs, region) suit the data before routing to it,
+and prefer an alias that stays on owned hardware for data that must not leave.
+
+Its credentials stay out of specs, logs and the registry:
+- API keys come from an environment variable (`key-env=`) or a file (`key-file=`, re-read when
+  it changes), never from the command line.
+- Google access tokens come from application default credentials. On GKE, workload identity
+  avoids key files altogether.
+- `${NAME}` templates in `url` and `header` may only read `CLUSFER_VAR_*` variables or ones the
+  spec lists in `allow-env=`, so a spec cannot send another variable to a remote.
+- The registry records only the remote's scheme and host.
+- The worker warns when a key would go over plain `http://` to anything but localhost.
+
 ## Logs
 
 The gateway logs one line per request with the key id, model, status, worker, token counts and
@@ -156,3 +172,4 @@ llama.cpp and vLLM do not log prompts at their default levels, so keep them ther
 - [ ] Metrics: internal listener and a token
 - [ ] Workers: only on trusted machines; separate NATS users if trust differs
 - [ ] Engines: vetted builds (`CLUSFER_LLAMA_SERVER`, `CLUSFER_VLLM`) or pinned images
+- [ ] Remote APIs: keys in `key-env`/`key-file` (or workload identity), providers' data terms checked

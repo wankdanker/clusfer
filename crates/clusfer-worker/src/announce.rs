@@ -11,12 +11,17 @@ use crate::hw::{Accel, Gpu, Hardware};
 use clusfer_proto::registry::{self, meta};
 use lictor_core::{Agent, AgentConfig, Registry, RegistryConfig};
 use lictor_store_nats::NatsStore;
-use lictor_types::{CheckDefinition, CheckKind, ServiceRegistration};
+use lictor_types::{CheckDefinition, CheckKind, HealthStatus, HealthUpdate, ServiceRegistration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+
+/// How long a worker-reported health state stays valid; it is reported every
+/// [`SELF_HEALTH_EVERY`] and at each change.
+pub const SELF_HEALTH_TTL: Duration = Duration::from_secs(30);
+pub const SELF_HEALTH_EVERY: Duration = Duration::from_secs(10);
 
 /// Where in the registry clusfer lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +76,11 @@ pub struct InstanceInfo {
     pub health_url: Option<String>,
     /// The worker label replies carry.
     pub worker: String,
+    /// `overflow` for an instance that takes jobs only when the others cannot keep up.
+    pub tier: Option<String>,
+    /// The worker reports this instance's health itself (a Lictor TTL check fed from its
+    /// health channel), for engines with no health URL to poll, such as a remote API.
+    pub self_health: bool,
 }
 
 impl InstanceInfo {
@@ -78,9 +88,20 @@ impl InstanceInfo {
         registry::service_id(&self.model, self.n)
     }
 
+    /// Check ids are unique per node, and one engine may serve several model names.
+    fn check_id(&self) -> String {
+        format!("health-{}", self.service_id()).chars().take(128).collect()
+    }
+
     /// The Lictor registration.
     pub fn registration(&self) -> ServiceRegistration {
-        let port = self.base_url.rsplit(':').next().and_then(|p| p.trim_end_matches('/').parse().ok()).unwrap_or(0);
+        let port = self.base_url.rsplit(':').next().and_then(|p| p.trim_end_matches('/').parse().ok()).unwrap_or(
+            match self.base_url.split_once("://") {
+                Some(("https", _)) => 443,
+                Some(("http", _)) => 80,
+                _ => 0,
+            },
+        );
         let mut r = ServiceRegistration::new(registry::SERVICE, port);
         r.id = Some(self.service_id());
         r.address = Some("127.0.0.1".into());
@@ -113,15 +134,20 @@ impl InstanceInfo {
         put(meta::FEATURES, list(&self.features));
         put(meta::WORKER, self.worker.clone());
         put(meta::VERSION, env!("CARGO_PKG_VERSION").to_string());
-        if let Some(url) = &self.health_url {
+        put(meta::TIER, self.tier.clone().unwrap_or_default());
+        if self.self_health {
+            let mut check = CheckDefinition::new(CheckKind::Ttl { ttl: SELF_HEALTH_TTL });
+            check.id = self.check_id();
+            check.name = "worker-reported health".into();
+            r.checks.push(check);
+        } else if let Some(url) = &self.health_url {
             let mut check = CheckDefinition::new(CheckKind::Http {
                 url: url.clone(),
                 method: "GET".into(),
                 headers: Default::default(),
                 tls_skip_verify: false,
             });
-            // Check ids are unique per node, and one engine may serve several model names.
-            check.id = format!("health-{}", self.service_id()).chars().take(128).collect();
+            check.id = self.check_id();
             check.name = "engine health".into();
             check.interval = Some(Duration::from_secs(5));
             check.timeout = Some(Duration::from_secs(3));
@@ -201,6 +227,9 @@ impl Announcer {
             .register(info.registration())
             .await
             .map_err(|e| format!("registering {}: {e}", info.service_id()))?;
+        if info.self_health {
+            self.report_health(info.check_id(), healthy.clone());
+        }
         let me = self.clone();
         tokio::spawn(async move {
             let mut healthy = healthy;
@@ -239,6 +268,34 @@ impl Announcer {
             }
         });
         Ok(())
+    }
+
+    /// Feed a TTL check from `healthy`: at each change, and often enough that it never expires
+    /// while the worker runs.
+    fn report_health(self: &Arc<Self>, check_id: String, mut healthy: watch::Receiver<bool>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let ok = *healthy.borrow_and_update();
+                let update = HealthUpdate {
+                    check_id: check_id.clone(),
+                    status: if ok { HealthStatus::Passing } else { HealthStatus::Critical },
+                    output: if ok { "taking jobs" } else { "not taking jobs (see the worker's log)" }.into(),
+                };
+                if let Err(e) = me.agent.update_health(update).await {
+                    tracing::debug!(check = %check_id, error = %e, "could not report health");
+                }
+                tokio::select! {
+                    r = healthy.changed() => if r.is_err() { return },
+                    _ = tokio::time::sleep(SELF_HEALTH_EVERY) => {}
+                }
+            }
+        });
+    }
+
+    /// The registry as this worker sees it.
+    pub fn catalog(&self) -> &Arc<lictor_core::Catalog> {
+        self.agent.catalog()
     }
 
     /// Resolves when the agent stops by itself: another process took over its node id.
@@ -281,6 +338,8 @@ mod tests {
             base_url: "http://127.0.0.1:41234".into(),
             health_url: Some("http://127.0.0.1:41234/health".into()),
             worker: "gpu-a/qwen3.5/1".into(),
+            tier: None,
+            self_health: false,
         }
     }
 
@@ -311,6 +370,13 @@ mod tests {
         assert_eq!(r.metadata[meta::CONTEXT_LENGTH], "8192");
         assert_eq!(r.metadata[meta::ENDPOINTS], "chat,completions");
         assert_eq!(r.metadata[meta::FEATURES], "none");
+        let mut remote = info();
+        (remote.self_health, remote.tier) = (true, Some("overflow".into()));
+        let r = remote.registration();
+        r.validate().unwrap();
+        assert_eq!(r.checks[0].kind, CheckKind::Ttl { ttl: SELF_HEALTH_TTL }, "not the HTTP check");
+        assert_eq!(r.metadata[meta::TIER], "overflow");
+        assert!(!info().registration().metadata.contains_key(meta::TIER));
     }
 
     #[test]

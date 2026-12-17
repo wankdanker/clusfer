@@ -216,6 +216,7 @@ async fn worker(
         slots,
         executor: Arc::new(HttpEngine::new(&stub.url)),
         healthy: health::always(),
+        gate: None,
     };
     let announcer = register(nats_url, model, name, slots, None).await;
     tokio::spawn(pull::run(client, inst, opts(ack_wait), stop.clone()));
@@ -231,6 +232,17 @@ async fn worker(
 /// Register an instance of `model` in the registry, as a worker does. Its endpoints are
 /// given (chat only), so nothing probes the stub engines. `health_url` adds a Lictor check.
 async fn register(nats_url: &str, model: &str, name: &str, slots: usize, health_url: Option<String>) -> Arc<Announcer> {
+    register_tier(nats_url, model, name, slots, health_url, None).await
+}
+
+async fn register_tier(
+    nats_url: &str,
+    model: &str,
+    name: &str,
+    slots: usize,
+    health_url: Option<String>,
+    tier: Option<&str>,
+) -> Arc<Announcer> {
     let client = async_nats::connect(nats_url).await.unwrap();
     let hw = clusfer_worker::hw::detect(Some(clusfer_worker::hw::Accel::Cpu));
     let node = format!("test-{}", rand_id());
@@ -257,6 +269,8 @@ async fn register(nats_url: &str, model: &str, name: &str, slots: usize, health_
         base_url: "http://127.0.0.1:9".into(),
         health_url,
         worker: name.into(),
+        tier: tier.map(str::to_string),
+        self_health: false,
     };
     announcer.announce(info, health::always()).await.unwrap();
     announcer
@@ -359,6 +373,67 @@ async fn request_round_trip_and_metering() {
     let own = clusfer_worker::metrics::global().render();
     assert!(own.contains(r#"clusfer_worker_jobs_total{instance="host-a/tiny/0",model="tiny",result="2xx"}"#), "{own}");
     assert!(own.contains(r#"clusfer_worker_engine_healthy{instance="host-a/tiny/0"} 1"#), "{own}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_overflow_tier_waits_until_the_queue_ages_or_no_primary_is_left() {
+    use clusfer_worker::overflow::Overflow;
+    setup();
+    let Some(server) = nats() else { return };
+    let url = server.url();
+    // Owned hardware that is registered and healthy but busy: it takes nothing here.
+    let primary = register(&url, "ovf", "gpu/ovf/0", 4, None).await;
+    // A paid API in the overflow tier.
+    let paid = stub(Mode::Ok, "paid").await;
+    let announcer = register_tier(&url, "ovf", "api/ovf/0", 16, None, Some("overflow")).await;
+    let primaries = Overflow::primaries_from(announcer.catalog().clone(), RegistrySettings::default().namespace);
+    let after = Duration::from_millis(1500);
+    let inst = Instance {
+        models: vec!["ovf".into()],
+        worker: "api/ovf/0".into(),
+        slots: 16,
+        executor: Arc::new(HttpEngine::new(&paid.url)),
+        healthy: health::always(),
+        gate: Some(Arc::new(Overflow::new(after, primaries.clone()))),
+    };
+    let stop = CancellationToken::new();
+    tokio::spawn(pull::run(
+        async_nats::connect(&url).await.unwrap(),
+        inst,
+        opts(Duration::from_secs(30)),
+        stop.clone(),
+    ));
+    wait_for_consumer(&url, "ovf").await;
+    let gw = gateway(&url, |_| {}).await;
+    wait_for_model(&gw, "ovf").await;
+    let until = |want: bool| {
+        let p = primaries.clone();
+        async move {
+            for _ in 0..200 {
+                if p("ovf") == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the overflow worker never saw a primary: {want}");
+        }
+    };
+    until(true).await;
+
+    let t = Instant::now();
+    let (status, headers, body) = chat(&gw, "ovf", Some(KEY)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(headers["x-clusfer-worker"], "api/ovf/0");
+    assert!(t.elapsed() >= after, "taken after {:?}, before the job was {after:?} old", t.elapsed());
+
+    // With the hardware gone, the paid API takes jobs at once.
+    primary.shutdown().await;
+    until(false).await;
+    let t = Instant::now();
+    let (status, headers, _) = chat(&gw, "ovf", Some(KEY)).await;
+    assert_eq!((status, &headers["x-clusfer-worker"]), (200, &"api/ovf/0".parse().unwrap()));
+    assert!(t.elapsed() < after, "took {:?}", t.elapsed());
+    stop.cancel();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

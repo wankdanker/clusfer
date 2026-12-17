@@ -285,6 +285,7 @@ version = "0.3.0"
 dependencies = [
  "async-nats",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "clusfer-proto",
  "flate2",
@@ -296,6 +297,7 @@ dependencies = [
  "lictor-types",
  "multer",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

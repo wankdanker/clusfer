@@ -5,6 +5,7 @@
 //! gets its own pull loop, and serves the model's name plus one per LoRA adapter.
 
 pub mod llamacpp;
+pub mod remote;
 pub mod vllm;
 pub mod whispercpp;
 
@@ -25,6 +26,7 @@ pub enum Kind {
     LlamaCpp,
     WhisperCpp,
     External,
+    Remote,
 }
 
 impl fmt::Display for Kind {
@@ -34,6 +36,7 @@ impl fmt::Display for Kind {
             Kind::LlamaCpp => "llamacpp",
             Kind::WhisperCpp => "whispercpp",
             Kind::External => "external",
+            Kind::Remote => "remote",
         })
     }
 }
@@ -51,12 +54,15 @@ pub fn choose(spec: &ModelSpec, hw: &Hardware) -> Result<Kind, String> {
     let name = &spec.name;
     match spec.get("engine").unwrap_or("auto") {
         "external" => return Ok(Kind::External),
+        "remote" => return Ok(Kind::Remote),
         "vllm" => return Ok(Kind::Vllm),
         "llamacpp" | "llama.cpp" | "llama" => return Ok(Kind::LlamaCpp),
         "whispercpp" | "whisper.cpp" | "whisper" => return Ok(Kind::WhisperCpp),
         "auto" => {}
         other => {
-            return Err(format!("model '{name}': unknown engine '{other}' (vllm, llamacpp, whispercpp, external)"));
+            return Err(format!(
+                "model '{name}': unknown engine '{other}' (vllm, llamacpp, whispercpp, external, remote)"
+            ));
         }
     }
     let Some(source) = spec.source.as_deref() else {
@@ -140,6 +146,22 @@ pub fn plan(specs: &[ModelSpec], hw: &Hardware) -> Result<Vec<Plan>, String> {
             s.get("url").ok_or_else(|| format!("model '{name}': engine=external needs url="))?;
             plans.push(Plan { spec: i, model: name.clone(), kind, n: 0, gpus: vec![], mem: None, slots });
             continue;
+        }
+        if kind == Kind::Remote {
+            s.get("url").ok_or_else(|| {
+                format!("model '{name}': engine=remote needs url= (the API root, e.g. https://openrouter.ai/api/v1)")
+            })?;
+            if !s.loras.is_empty() {
+                return Err(format!("model '{name}': a remote takes no LoRA adapters; give each its own model"));
+            }
+            let slots = slots.unwrap_or(remote::DEFAULT_SLOTS);
+            for n in 0..replicas.unwrap_or(1) {
+                plans.push(Plan { spec: i, model: name.clone(), kind, n, gpus: vec![], mem: None, slots });
+            }
+            continue;
+        }
+        if !s.headers.is_empty() {
+            return Err(format!("model '{name}': header= is for engine=remote"));
         }
         if s.source.is_none() {
             return Err(format!("model '{name}': engine={kind} needs a source (--model {name}=org/repo)"));
@@ -334,6 +356,8 @@ pub struct Started {
     pub infos: Vec<Vec<InstanceInfo>>,
     /// Supervisor tasks; they end once the engine-stop token is cancelled and the engines exit.
     pub supervisors: Vec<tokio::task::JoinHandle<()>>,
+    /// For each instance, in the same order: `overflow-after` if it is in the overflow tier.
+    pub overflow: Vec<Option<Duration>>,
 }
 
 const HEALTH_EVERY: Duration = Duration::from_secs(2);
@@ -349,11 +373,22 @@ pub fn start(
     stop_engines: &CancellationToken,
     stop_health: &CancellationToken,
 ) -> Result<Started, String> {
-    let mut started = Started { instances: Vec::new(), infos: Vec::new(), supervisors: Vec::new() };
+    let mut started =
+        Started { instances: Vec::new(), infos: Vec::new(), supervisors: Vec::new(), overflow: Vec::new() };
     for p in plans {
         let s = &specs[p.spec];
         let worker = format!("{}/{}", settings.worker_name, p.label());
+        let overflow = tier(s)?;
+        let mut remote_setup = None;
         let (base, health_url, healthy) = match p.kind {
+            Kind::Remote => {
+                let setup = remote::Setup::from_spec(s)?;
+                let health = remote::Health::new(remote::AUTH_PAUSE);
+                let healthy = health.subscribe();
+                let base = setup.url.clone();
+                remote_setup = Some((setup, health));
+                (base, None, healthy)
+            }
             Kind::External => {
                 let url = s.get("url").unwrap_or_default().trim_end_matches('/').to_string();
                 let health_url = match s.get("health") {
@@ -414,9 +449,11 @@ pub fn start(
             Kind::LlamaCpp => Some(s.count("max-len")?.unwrap_or(llamacpp::DEFAULT_MAX_LEN) as u64),
             _ => s.count("max-len")?.map(|n| n as u64),
         };
-        // whisper.cpp serves speech to text and nothing else, so there is nothing to probe.
+        // whisper.cpp serves speech to text and nothing else, so there is nothing to probe;
+        // a remote is not probed (it may charge for it), so it says chat unless told otherwise.
         let endpoints = match (s.endpoints()?, p.kind) {
             (None, Kind::WhisperCpp) => Some(["transcriptions".to_string(), "translations".to_string()].into()),
+            (None, Kind::Remote) => Some(["chat".to_string()].into()),
             (e, _) => e,
         };
         let base_info = InstanceInfo {
@@ -427,9 +464,13 @@ pub fn start(
             engine_version: match p.kind {
                 Kind::LlamaCpp => programs.llama_version.clone(),
                 Kind::Vllm => programs.vllm_version.clone(),
-                Kind::WhisperCpp | Kind::External => None,
+                Kind::WhisperCpp | Kind::External | Kind::Remote => None,
             },
-            source: s.source.clone().or_else(|| s.get("url").map(str::to_string)),
+            // Only the remote's origin: its path may carry settings from the environment.
+            source: match &remote_setup {
+                Some((r, _)) => Some(format!("{} at {}", r.upstream, remote::origin(&r.url))),
+                None => s.source.clone().or_else(|| s.get("url").map(str::to_string)),
+            },
             accel: hw.accel,
             gpus: hw.gpus.iter().filter(|g| p.gpus.contains(&g.index)).cloned().collect(),
             mem: p.mem,
@@ -437,9 +478,11 @@ pub fn start(
             context_length,
             features: endpoints.as_ref().map(|_| Default::default()),
             endpoints,
-            base_url: base.clone(),
+            base_url: if remote_setup.is_some() { remote::origin(&base) } else { base.clone() },
             health_url,
             worker: worker.clone(),
+            tier: overflow.map(|_| crate::overflow::TIER.to_string()),
+            self_health: remote_setup.is_some(),
         };
         // Each adapter is its own model on the same instance. llama.cpp loads them all and is
         // told on every request which to apply: none for the model itself (it would apply
@@ -456,6 +499,14 @@ pub fn start(
         if p.kind == Kind::LlamaCpp && !s.loras.is_empty() {
             adapters.insert(p.model.clone(), scales(None));
         }
+        // The name the engine knows the model by: a remote's own name for it.
+        let engine_name = match &remote_setup {
+            Some((r, _)) => r.upstream.clone(),
+            None => p.model.clone(),
+        };
+        if engine_name != p.model {
+            adapters.insert(p.model.clone(), serde_json::json!({ "model": engine_name }));
+        }
         // Aliases are more names for the model itself, each its own queue. The engine knows the
         // model by its first name (vLLM refuses any other), so requests say that one.
         for alias in &s.aliases {
@@ -464,7 +515,7 @@ pub fn start(
                 Some(serde_json::Value::Object(f)) => f.clone(),
                 _ => serde_json::Map::new(),
             };
-            fields.insert("model".into(), p.model.clone().into());
+            fields.insert("model".into(), engine_name.clone().into());
             adapters.insert(alias.clone(), fields.into());
         }
         for (i, l) in s.loras.iter().enumerate() {
@@ -480,14 +531,42 @@ pub fn start(
         }
         let models: Vec<String> = infos.iter().map(|i| i.model.clone()).collect();
         started.infos.push(infos);
-        tracing::info!(instance = %p.label(), engine = %p.kind, models = ?models, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %base, "instance planned");
+        let shown = if remote_setup.is_some() { remote::origin(&base) } else { base.clone() };
+        tracing::info!(instance = %p.label(), engine = %p.kind, models = ?models, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %shown, tier = ?overflow.map(|_| crate::overflow::TIER), "instance planned");
         let mut engine = HttpEngine::new(base).with_adapters(adapters);
         if p.kind == Kind::WhisperCpp {
             engine = engine.with_translate_at(whispercpp::PATH);
         }
-        started.instances.push(Instance { models, worker, slots: p.slots, executor: Arc::new(engine), healthy });
+        let executor: Arc<dyn crate::Executor> = match remote_setup {
+            Some((r, health)) => {
+                Arc::new(remote::RemoteEngine::new(engine.api_base().with_headers(r.headers), r.credential, health))
+            }
+            None => Arc::new(engine),
+        };
+        started.instances.push(Instance { models, worker, slots: p.slots, executor, healthy, gate: None });
+        started.overflow.push(overflow);
     }
     Ok(started)
+}
+
+/// `overflow-after` for a spec in the overflow tier (`tier=overflow`), `None` otherwise.
+fn tier(s: &ModelSpec) -> Result<Option<Duration>, String> {
+    let name = &s.name;
+    match s.get("tier") {
+        None | Some("primary") => {
+            if s.get("overflow-after").is_some() {
+                return Err(format!("model '{name}': overflow-after= needs tier=overflow"));
+            }
+            Ok(None)
+        }
+        Some(crate::overflow::TIER) => match s.get("overflow-after") {
+            None => Ok(Some(crate::overflow::DEFAULT_AFTER)),
+            Some(v) => {
+                crate::overflow::parse_duration(v).map(Some).map_err(|e| format!("model '{name}': overflow-after: {e}"))
+            }
+        },
+        Some(other) => Err(format!("model '{name}': tier={other} is not known (overflow, primary)")),
+    }
 }
 
 /// Extra engine arguments from `args=`, split on whitespace.

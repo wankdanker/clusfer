@@ -22,6 +22,8 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
 >   One decision models.
 > - **More than chat:** embeddings, speech to text (whisper.cpp, in CI) and OCR with a vision
 >   model such as PaddleOCR-VL.
+> - **Remote APIs:** OpenRouter, Vertex AI (with Google credentials) or LiteLLM as an engine,
+>   optionally as an overflow tier behind owned hardware (tested against a stub provider).
 > - **Workers:** they detect their hardware, check that the weights fit, install and supervise
 >   llama.cpp (CPU, Apple Metal, Vulkan on NVIDIA and AMD) and vLLM (NVIDIA), and register in
 >   Lictor, which `/v1/models` and `clusfer status` read.
@@ -188,20 +190,27 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `engine` | `llamacpp`, `vllm`, `whispercpp` or `external` | GGUF sources: `llamacpp`; `ggml-*.bin`: `whispercpp`; others: `vllm` on NVIDIA |
-| `slots` | Requests in flight at once per instance | llama.cpp 4, vLLM 64, whisper.cpp 1 |
+| `engine` | `llamacpp`, `vllm`, `whispercpp`, `external` or `remote` | GGUF sources: `llamacpp`; `ggml-*.bin`: `whispercpp`; others: `vllm` on NVIDIA |
+| `slots` | Requests in flight at once per instance | llama.cpp 4, vLLM 64, whisper.cpp 1, remote 16 |
 | `gpus` | GPUs this model may use | all |
 | `tp` | GPUs per instance (vLLM tensor parallel) | vLLM 1; llama.cpp all of `gpus` |
 | `replicas` | Instances of this model | GPUs ÷ `tp` (1 on CPU) |
 | `mem` | vLLM: share of each GPU's memory per instance | 0.90 split between the instances on a GPU |
 | `max-len` | Context length per request | llama.cpp 4096; vLLM the model's |
 | `args` | More engine arguments, e.g. `args="--enforce-eager"`. vLLM needs its tool-calling flags here for clients that send `tools` (e.g. `args="--enable-auto-tool-choice --tool-call-parser hermes"`, the parser depending on the model) | |
-| `url` | `external`: the engine's root URL | |
+| `url` | `external`: the engine's root URL. `remote`: the API root, version included (`https://openrouter.ai/api/v1`) | |
 | `health` | `external`: health URL, or `none` | `<url>/health` |
 | `lora` | A LoRA adapter served as its own model: `lora=name=source` (repeatable) | |
 | `alias` | More names for the model, each its own queue: `alias=ccr.qwen` (repeatable, or joined by `+`) | |
 | `endpoints` | What the model answers, joined by `+` (e.g. `endpoints=systemone`), for a server that rejects the probe requests. On llama.cpp, `embeddings` starts it with `--embeddings` and `rerank` with `--reranking` | probed |
 | `threads` | whisper.cpp: CPU threads per instance | the CPUs ÷ instances, at most 16 |
+| `key-env` | `remote`: the environment variable that holds the API key | |
+| `key-file` | `remote`: a file that holds the API key, read again when it changes | |
+| `auth` | `remote`: `google` for Google access tokens (Vertex AI) | none |
+| `header` | `remote`: a header for every request, `header=X-Title=clusfer` (repeatable; not `Authorization`) | |
+| `allow-env` | `remote`: more variables `url` and `header` may use as `${NAME}`, joined by `+` | `CLUSFER_VAR_*` only |
+| `tier` | `overflow`: take jobs only when the model's other instances cannot keep up | |
+| `overflow-after` | `tier=overflow`: how long the oldest job may wait before this instance takes jobs | `10s` |
 
 Engines and how the worker gets them:
 
@@ -211,6 +220,7 @@ Engines and how the worker gets them:
 | vLLM | NVIDIA (AMD with your own ROCm build) | `vllm` on PATH, else a virtual environment made with a pinned uv (Linux) |
 | whisper.cpp | CPU (GPU with a CUDA or Vulkan build) | `whisper-server` on PATH or `--whisper-server`: whisper.cpp publishes no Linux builds, so build it (see below) |
 | external | Anything OpenAI-compatible you run (Ollama, SGLang, TGI) | Nothing to install |
+| remote | An OpenAI-compatible API someone else runs (OpenRouter, Vertex AI, a LiteLLM proxy) | Nothing to install |
 
 Examples: on 4 GPUs, `--model q=Qwen/Qwen3-8B` runs 4 instances and `--model q=Qwen/Qwen3-32B,tp=2`
 runs 2. On one large GPU, `--model chat=Qwen/Qwen3-30B-A3B,mem=0.6 --model embed=Qwen/Qwen3-Embedding-4B,mem=0.3`
@@ -229,6 +239,86 @@ every worker. With `--model qwen=Qwen/Qwen3-8B,alias=ccr.qwen` on your own machi
 `--model qwen=Qwen/Qwen3-8B` on rented ones, `qwen` goes to any of them and `ccr.qwen` only to
 yours. Each name is its own queue and its own entry in `/v1/models`, sharing the instance's
 slots; the engine is always asked for the first name, so answers say `"model": "qwen"`.
+
+### Remote APIs and the overflow tier
+
+`engine=remote` makes a worker forward a model's jobs to an OpenAI-compatible API: OpenRouter,
+Vertex AI, or a LiteLLM proxy in front of anything else (Bedrock, Azure OpenAI). The model keeps
+your name in the queue and in `/v1/models`. The source is its name at the remote, and every
+request is sent with that name.
+
+```bash
+# OpenRouter
+export OPENROUTER_API_KEY=sk-or-...
+clusfer worker --model 'qwen=qwen/qwen3-235b-a22b,engine=remote,url=https://openrouter.ai/api/v1,key-env=OPENROUTER_API_KEY,header=X-Title=clusfer'
+
+# Vertex AI, with Google's credentials (see below)
+export CLUSFER_VAR_PROJECT=my-project
+clusfer worker --model 'gemini=google/gemini-2.5-flash,engine=remote,auth=google,url=https://aiplatform.googleapis.com/v1/projects/${CLUSFER_VAR_PROJECT}/locations/global/endpoints/openapi'
+
+# A LiteLLM proxy (no Google auth needed, even for Vertex models behind it)
+export LITELLM_KEY=sk-...
+clusfer worker --model 'claude=bedrock-claude,engine=remote,url=http://litellm:4000/v1,key-env=LITELLM_KEY'
+```
+
+**Secrets never go on the command line**, where the process list and shell history would show
+them:
+- `key-env=VAR` reads the key from an environment variable once, at start.
+- `key-file=PATH` reads it from a file and reads it again when the file changes, so a rotated
+  Kubernetes Secret is picked up without a restart.
+- `header=` cannot set `Authorization`.
+- The registry, `clusfer status` and the logs show only the remote's scheme and host.
+
+**Templates.** `url` and `header` values can take settings from the environment as `${NAME}`
+(single-quote the spec so the shell leaves them alone). A spec may only use variables named
+`CLUSFER_VAR_*`, or ones listed in `allow-env=NAME+NAME2`, so it cannot copy any other variable,
+such as a key, to a remote. A variable that is not set is a startup error.
+
+**Google credentials** (`auth=google`) come from wherever Google's application default
+credentials are found, in this order:
+1. The file `GOOGLE_APPLICATION_CREDENTIALS` names: a service account key, or the file
+   `gcloud auth application-default login` writes.
+2. That gcloud file in its usual place.
+3. The metadata server, on GCE, on GKE with workload identity, or on Cloud Run.
+
+The account needs the Vertex AI User role. Tokens are cached until five minutes before they
+expire.
+
+**Behavior.**
+- *Model names.* The name is changed in JSON bodies (chat, completions, embeddings); speech to
+  text forms are sent as they are, so for those use the remote's name as yours.
+- *Endpoints.* A remote is not probed (the probes could cost money), so it is listed for chat
+  unless `endpoints=` says more, such as `endpoints=chat+embeddings`.
+- *Errors.* A 401 or 403 stops the instance taking jobs for a minute (the registry shows it
+  failing) and puts the job back for another worker. A 429 puts the job back too.
+- *Slots.* `slots` limits how many calls the worker makes at once; keep it under the remote's
+  rate limit.
+
+**Overflow.** With `tier=overflow`, an instance takes jobs from the model's queue only when the
+model's other instances cannot keep up:
+- none of them is healthy, or
+- the oldest job has waited longer than `overflow-after` (10 s by default).
+
+Put a paid API behind your own hardware under the same name, and the hardware does the work while
+it keeps up:
+
+```bash
+# on your GPU machines
+clusfer worker --model qwen=Qwen/Qwen3-8B,alias=ccr.qwen
+# on one small machine
+clusfer worker --model 'qwen=qwen/qwen3-8b,engine=remote,url=https://openrouter.ai/api/v1,key-env=OPENROUTER_API_KEY,tier=overflow,overflow-after=15s'
+```
+
+Requests for `ccr.qwen` stay on your hardware; `qwen` spills to OpenRouter under load. A few
+things to know:
+- The tier works with any engine, not only `remote`.
+- Requests already pinned to an overflow instance (session affinity) still go to it.
+- Reading the oldest job's age needs `$JS.API.STREAM.MSG.GET.JOBS` for the worker's NATS user
+  (the production `nats.conf` has it). Without it, the worker times the wait itself from when it
+  first sees jobs waiting.
+- Two things to weigh first. Prompts sent to a remote leave your network. And a name stands for
+  one quality level, so overflow to a different model only under a name your clients accept that
+  for.
 
 Before starting anything the worker checks that each instance's weights fit what it is given:
 the size of the chosen quant's `.gguf` files or the `.safetensors` files, from the Hugging Face

@@ -3,10 +3,12 @@
 use clusfer_worker::announce::{self, Announcer};
 use clusfer_worker::engine::{self, Settings};
 use clusfer_worker::hw::{self, Accel};
+use clusfer_worker::overflow::Overflow;
 use clusfer_worker::spec::{self, ModelSpec};
 use clusfer_worker::{PullOptions, pull};
 use clyops::Values;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// The models to serve: `--model` flags, else `CLUSFER_MODEL` (`;`-separated).
@@ -105,7 +107,8 @@ pub async fn run(v: &Values) -> Result<(), String> {
         let announcer = Announcer::start(client.clone(), &registry, node_id.clone(), &hw).await?;
         tracing::info!(node = %node_id, namespace = %registry.namespace, region = %registry.region, "registered with Lictor");
         for (names, inst) in infos.into_iter().zip(&started.instances) {
-            if let Some(first) = names.first() {
+            // A remote's /metrics is not the worker's to pass through.
+            if let Some(first) = names.first().filter(|i| i.engine != "remote") {
                 clusfer_worker::metrics::global().engine(&inst.worker, &first.base_url);
             }
             for info in names {
@@ -123,7 +126,11 @@ pub async fn run(v: &Values) -> Result<(), String> {
                 }
             });
         }
-        for inst in started.instances {
+        for (mut inst, overflow) in started.instances.into_iter().zip(started.overflow) {
+            if let Some(after) = overflow {
+                let primaries = Overflow::primaries_from(announcer.catalog().clone(), registry.namespace.clone());
+                inst.gate = Some(Arc::new(Overflow::new(after, primaries)));
+            }
             tasks.push(tokio::spawn(pull::run(client.clone(), inst, opts.clone(), shutdown.clone())));
         }
         let fenced = tokio::select! {
