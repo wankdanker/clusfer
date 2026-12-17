@@ -16,8 +16,8 @@
 
 x-clusfer: &clusfer
   # A released version, not :latest. For byte-for-byte repeatable deploys pin the digest:
-  # CLUSFER_IMAGE=ghcr.io/wankdanker/clusfer:0.3.0@sha256:<digest from the release page>
-  image: ${CLUSFER_IMAGE:-ghcr.io/wankdanker/clusfer:0.3.0}
+  # CLUSFER_IMAGE=ghcr.io/wankdanker/clusfer:0.4.0@sha256:<digest from the release page>
+  image: ${CLUSFER_IMAGE:-ghcr.io/wankdanker/clusfer:0.4.0}
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]
