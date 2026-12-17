@@ -150,6 +150,8 @@ over the file.
 | `CLUSFER_REQUEST_TIMEOUT` | gateway | Longest a request may queue and run (default `300s`) |
 | `CLUSFER_MAX_QUEUE_AGE` | gateway | 429 once a model's oldest waiting job is older than this (default `120s`) |
 | `CLUSFER_AFFINITY` | gateway | `on` (default) or `off`: send a conversation to the instance that has its prompt cached |
+| `CLUSFER_METRICS_LISTEN` | both | Gateway: serve `/metrics` only on this address (default: on the API listener). Worker: serve metrics here (default: off) |
+| `CLUSFER_METRICS_TOKEN` | both | Bearer token `/metrics` requires (default: none) |
 | `CLUSFER_AFFINITY_WAIT` | gateway | How long a request waits for that instance before any instance may take it (default `2s`) |
 
 ### Model specs
@@ -211,8 +213,8 @@ quantizations only when they have been checked to answer alike.
 ## The API
 
 `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/rerank`
-and `/v1/systemone` pass the body to the engine unchanged. `GET /metrics` gives Prometheus counters per key and model
-(requests by status, seconds, prompt and completion tokens).
+and `/v1/systemone` pass the body to the engine unchanged. `GET /metrics` is described under
+[Metrics](#metrics).
 
 With `"stream": true` the engine's server-sent events reach the client as the engine sends them:
 the worker forwards each chunk over NATS as a numbered frame, and the gateway passes it straight
@@ -327,6 +329,32 @@ INSTANCE       STATUS   SOURCE                                      ENGINE    AC
 home-a/tiny/0  passing  unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M  llamacpp  cpu    -     2      vm    home
 home-b/tiny/0  passing  unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M  llamacpp  cpu    -     3      vm    home
 ```
+
+## Metrics
+
+Both commands export Prometheus metrics.
+
+**Gateway**, at `/metrics` on the API listener, or only on `CLUSFER_METRICS_LISTEN` (an internal
+address) when that is set:
+- `clusfer_requests_total`, `clusfer_request_seconds_total` and `clusfer_tokens_total` per key,
+  model and status;
+- `clusfer_request_duration_seconds` (histogram) and `clusfer_requests_in_flight` per model;
+- `clusfer_affinity_total` per model and placement;
+- per model, from the registry and the queue: `clusfer_model_instances`,
+  `clusfer_model_healthy_instances`, `clusfer_model_slots`, `clusfer_queue_waiting`,
+  `clusfer_queue_running` and `clusfer_queue_oldest_seconds`.
+
+**Worker**, only when `CLUSFER_METRICS_LISTEN` is set (a worker otherwise listens on nothing):
+- `/metrics` has `clusfer_worker_jobs_total` per instance, model and result (`2xx`, `4xx`,
+  `5xx`, `failed`, `retried`, `dropped`, `cancelled`), `clusfer_worker_job_seconds`
+  (histogram), `clusfer_worker_jobs_in_flight`, `clusfer_worker_slots`,
+  `clusfer_worker_engine_healthy` and `clusfer_worker_engine_restarts_total`;
+- `/engines/<instance>/metrics` passes through the engine's own metrics, e.g.
+  `/engines/gpu-1/qwen/0/metrics` for llama.cpp's `llamacpp:*` or vLLM's `vllm:*` (tokens per
+  second, KV cache use, queue).
+
+With `CLUSFER_METRICS_TOKEN`, scrapes need `Authorization: Bearer <token>` (Prometheus:
+`authorization: {credentials: ...}`).
 
 ## How it works
 

@@ -334,6 +334,42 @@ async fn request_round_trip_and_metering() {
     let metrics = reqwest::get(format!("{}/metrics", gw.url)).await.unwrap().text().await.unwrap();
     assert!(metrics.contains(r#"clusfer_tokens_total{key="default",model="tiny",kind="prompt"} 11"#), "{metrics}");
     assert!(metrics.contains(r#"clusfer_requests_total{key="default",model="tiny",status="200"} 1"#), "{metrics}");
+    for line in [
+        r#"clusfer_request_duration_seconds_count{model="tiny"} 1"#,
+        r#"clusfer_requests_in_flight{model="tiny"} 0"#,
+        r#"clusfer_model_healthy_instances{model="tiny"} 1"#,
+        r#"clusfer_model_slots{model="tiny"} 4"#,
+        r#"clusfer_queue_waiting{model="tiny"} 0"#,
+    ] {
+        assert!(metrics.contains(line), "missing {line}\n{metrics}");
+    }
+    // The worker's own registry (the workers in these tests share the process's).
+    let own = clusfer_worker::metrics::global().render();
+    assert!(own.contains(r#"clusfer_worker_jobs_total{instance="host-a/tiny/0",model="tiny",result="2xx"}"#), "{own}");
+    assert!(own.contains(r#"clusfer_worker_engine_healthy{instance="host-a/tiny/0"} 1"#), "{own}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_can_move_off_the_api_and_need_a_token() {
+    setup();
+    let Some(server) = nats() else { return };
+    let gw = gateway(&server.url(), |c| {
+        c.metrics_on_api = false;
+        c.metrics_token = Some("scrape".into());
+    })
+    .await;
+    let on_api = reqwest::get(format!("{}/metrics", gw.url)).await.unwrap();
+    assert_eq!(on_api.status(), 404, "metrics are not on the API listener");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+    let router = gw.gw.metrics_router();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let c = reqwest::Client::new();
+    assert_eq!(c.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(c.get(&url).bearer_auth("wrong").send().await.unwrap().status(), 401);
+    let ok = c.get(&url).bearer_auth("scrape").send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    assert!(ok.text().await.unwrap().contains("# TYPE clusfer_requests_total counter"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

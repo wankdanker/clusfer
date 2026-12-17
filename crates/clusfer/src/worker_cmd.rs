@@ -104,11 +104,24 @@ pub async fn run(v: &Values) -> Result<(), String> {
         let announcer = Announcer::start(client.clone(), &registry, node_id.clone(), &hw).await?;
         tracing::info!(node = %node_id, namespace = %registry.namespace, region = %registry.region, "registered with Lictor");
         for (names, inst) in infos.into_iter().zip(&started.instances) {
+            if let Some(first) = names.first() {
+                clusfer_worker::metrics::global().engine(&inst.worker, &first.base_url);
+            }
             for info in names {
                 announcer.announce(info, inst.healthy.clone()).await?;
             }
         }
         let mut tasks = Vec::new();
+        if let Some(addr) = Some(v.str("CLUSFER_METRICS_LISTEN")).filter(|a| !a.is_empty()) {
+            let listener = clusfer_worker::metrics::bind(addr).await?;
+            let stop = stop_engines.clone();
+            let token = Some(v.str("CLUSFER_METRICS_TOKEN").to_string()).filter(|t| !t.is_empty());
+            tokio::spawn(async move {
+                if let Err(e) = clusfer_worker::metrics::serve(listener, token, stop).await {
+                    tracing::warn!(error = %e, "metrics listener stopped");
+                }
+            });
+        }
         for inst in started.instances {
             tasks.push(tokio::spawn(pull::run(client.clone(), inst, opts.clone(), shutdown.clone())));
         }

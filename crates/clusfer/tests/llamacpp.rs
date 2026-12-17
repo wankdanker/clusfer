@@ -81,6 +81,8 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     let data = data.to_str().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let listen = format!("127.0.0.1:{port}");
+    let metrics_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let metrics_addr = format!("127.0.0.1:{metrics_port}");
     let gw = format!("http://{listen}");
     let _gateway = clusfer(&["gateway", "--listen", &listen], &server.url(), &dir.path().join("gw.log"));
     let mut a = clusfer(
@@ -89,7 +91,21 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         &dir.path().join("a.log"),
     );
     let _b = clusfer(
-        &["worker", "--name", "b", "--accel", "cpu", "--data-dir", data, "--model", MODEL, "--model", DECISION],
+        &[
+            "worker",
+            "--name",
+            "b",
+            "--accel",
+            "cpu",
+            "--data-dir",
+            data,
+            "--model",
+            MODEL,
+            "--model",
+            DECISION,
+            "--metrics-listen",
+            &metrics_addr,
+        ],
         &server.url(),
         &dir.path().join("b.log"),
     );
@@ -291,6 +307,15 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         .await
         .unwrap();
     assert_eq!(refused.status(), 400);
+
+    // Worker b's metrics: its own, and llama.cpp's passed through.
+    let own = client.get(format!("http://{metrics_addr}/metrics")).send().await.unwrap().text().await.unwrap();
+    assert!(own.contains(r#"clusfer_worker_jobs_total{instance="b/dec/0",model="dec",result="2xx"}"#), "{own}");
+    assert!(own.contains(r#"clusfer_worker_engine_healthy{instance="b/tiny/0"} 1"#), "{own}");
+    let engine = client.get(format!("http://{metrics_addr}/engines/b/tiny/0/metrics")).send().await.unwrap();
+    assert_eq!(engine.status(), 200);
+    let engine = engine.text().await.unwrap();
+    assert!(engine.contains("llamacpp:"), "{engine}");
 
     let status = Command::new(env!("CARGO_BIN_EXE_clusfer"))
         .args(["status", "--json"])

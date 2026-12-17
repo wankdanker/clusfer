@@ -29,6 +29,7 @@ serde.workspace = true
 flate2.workspace = true
 tar.workspace = true
 zip.workspace = true
+axum.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -36,4 +37,3 @@ libc.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
-axum.workspace = true

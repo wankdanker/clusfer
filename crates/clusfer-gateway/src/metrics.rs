@@ -5,6 +5,8 @@ use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use clusfer_proto::prom::{Histogram, esc};
+
 #[derive(Default, Clone, Copy)]
 struct Counts {
     requests: u64,
@@ -18,10 +20,29 @@ pub struct Metrics {
     by: Mutex<BTreeMap<(String, String, u16), Counts>>,
     /// Requests per model and affinity placement (none, new, pinned, moved).
     placements: Mutex<BTreeMap<(String, &'static str), u64>>,
+    /// Request durations per model.
+    seconds: Mutex<BTreeMap<String, Histogram>>,
+    /// Requests per model being answered now.
+    in_flight: Mutex<BTreeMap<String, i64>>,
+}
+
+/// A gauge: name, help, and its value for a model.
+type Gauge = (&'static str, &'static str, fn(&ModelState) -> String);
+
+/// A model's registry and queue state, for the gauges.
+pub struct ModelState {
+    pub model: String,
+    pub instances: usize,
+    pub healthy: usize,
+    pub slots: usize,
+    pub waiting: u64,
+    pub running: u64,
+    pub oldest_seconds: f64,
 }
 
 impl Metrics {
     pub fn record(&self, key: &str, model: &str, status: u16, usage: Option<(u64, u64)>, elapsed: Duration) {
+        self.seconds.lock().expect("metrics").entry(model.to_string()).or_default().observe(elapsed.as_secs_f64());
         let mut by = self.by.lock().expect("metrics");
         let c = by.entry((key.to_string(), model.to_string(), status)).or_default();
         c.requests += 1;
@@ -30,6 +51,44 @@ impl Metrics {
             c.prompt_tokens += p;
             c.completion_tokens += q;
         }
+    }
+
+    pub fn enter(&self, model: &str) {
+        *self.in_flight.lock().expect("metrics").entry(model.to_string()).or_default() += 1;
+    }
+
+    pub fn leave(&self, model: &str) {
+        *self.in_flight.lock().expect("metrics").entry(model.to_string()).or_default() -= 1;
+    }
+
+    /// The counters, then the gauges of `models` (registry and queue state).
+    pub fn render_with(&self, models: &[ModelState]) -> String {
+        let mut out = self.render();
+        out.push_str("# HELP clusfer_request_duration_seconds Time from receiving a request to its answer (for a stream, its end).\n");
+        out.push_str("# TYPE clusfer_request_duration_seconds histogram\n");
+        for (m, h) in self.seconds.lock().expect("metrics").iter() {
+            h.render(&mut out, "clusfer_request_duration_seconds", &format!("model=\"{}\"", esc(m)));
+        }
+        out.push_str("# HELP clusfer_requests_in_flight Requests this gateway is answering now.\n");
+        out.push_str("# TYPE clusfer_requests_in_flight gauge\n");
+        for (m, n) in self.in_flight.lock().expect("metrics").iter() {
+            let _ = writeln!(out, "clusfer_requests_in_flight{{model=\"{}\"}} {n}", esc(m));
+        }
+        let gauges: [Gauge; 6] = [
+            ("clusfer_model_instances", "Registered instances of the model.", |s| s.instances.to_string()),
+            ("clusfer_model_healthy_instances", "Instances passing their health check.", |s| s.healthy.to_string()),
+            ("clusfer_model_slots", "Slots of the healthy instances.", |s| s.slots.to_string()),
+            ("clusfer_queue_waiting", "Jobs not yet taken by a worker.", |s| s.waiting.to_string()),
+            ("clusfer_queue_running", "Jobs taken and not yet answered.", |s| s.running.to_string()),
+            ("clusfer_queue_oldest_seconds", "Age of the oldest waiting job.", |s| format!("{:.3}", s.oldest_seconds)),
+        ];
+        for (name, help, value) in gauges {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+            for s in models {
+                let _ = writeln!(out, "{name}{{model=\"{}\"}} {}", esc(&s.model), value(s));
+            }
+        }
+        out
     }
 
     pub fn placement(&self, model: &str, placement: &'static str) {
@@ -71,10 +130,6 @@ impl Metrics {
         }
         out
     }
-}
-
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
 /// `usage.prompt_tokens` and `usage.completion_tokens` from an OpenAI reply body.

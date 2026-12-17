@@ -179,6 +179,19 @@ pub async fn run(
     let paused_until = Arc::new(AtomicU64::new(0));
     let mut rotate = 0usize;
     tracing::info!(models = ?instance.models, worker = %instance.worker, pin = %pin, slots, "pulling jobs");
+    crate::metrics::global().instance(&instance.worker, slots);
+    let health_gauge = {
+        let (mut healthy, worker, stop) = (instance.healthy.clone(), instance.worker.clone(), shutdown.clone());
+        AbortOnDrop(tokio::spawn(async move {
+            loop {
+                crate::metrics::global().healthy(&worker, *healthy.borrow_and_update());
+                tokio::select! {
+                    r = healthy.changed() => if r.is_err() { break },
+                    _ = stop.cancelled() => break,
+                }
+            }
+        }))
+    };
 
     while !shutdown.is_cancelled() {
         if !*instance.healthy.borrow_and_update() {
@@ -258,6 +271,7 @@ pub async fn run(
     if drained.is_err() {
         tracing::warn!(worker = %instance.worker, "drain timed out; unfinished jobs will be redelivered");
     }
+    drop(health_gauge);
     let _ = client.flush().await;
     Ok(())
 }
@@ -299,8 +313,28 @@ async fn cancelled(sub: &mut Option<async_nats::Subscriber>, worker: &str) {
     std::future::pending::<()>().await
 }
 
-/// Run one delivered job to its outcome.
+/// Run one delivered job to its outcome, counted in the worker's metrics.
 pub async fn handle(
+    link: &Link,
+    msg: jetstream::Message,
+    executor: &dyn Executor,
+    worker: &str,
+    progress_every: Duration,
+) -> Outcome {
+    let model = msg
+        .headers
+        .as_ref()
+        .and_then(|h| h.get(proto::header::MODEL))
+        .map(|v| v.as_str().to_string())
+        .unwrap_or_default();
+    let started = std::time::Instant::now();
+    crate::metrics::global().started(worker);
+    let outcome = run_job(link, msg, executor, worker, progress_every).await;
+    crate::metrics::global().finished(worker, &model, outcome, started.elapsed());
+    outcome
+}
+
+async fn run_job(
     link: &Link,
     msg: jetstream::Message,
     executor: &dyn Executor,

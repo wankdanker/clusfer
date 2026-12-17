@@ -32,6 +32,8 @@ pub fn build() -> Cli {
     w.opt("CLUSFER_LLAMA_SERVER", "llama-server", "", "optional", "llama-server to run (default: from PATH, else installs llama.cpp)").rule("path").group("Engines");
     w.opt("CLUSFER_VLLM", "vllm", "", "optional", "vllm to run (default: from PATH, else installs vLLM; NVIDIA on Linux)").rule("path").group("Engines");
     w.opt("CLUSFER_FIT_CHECK", "fit-check", "", "on", "Check that each model's weights fit its GPUs (or memory) before starting").rule("choice:on,off").group("Engines");
+    w.opt("CLUSFER_METRICS_LISTEN", "metrics-listen", "", "optional", "Serve Prometheus metrics on this address, e.g. 127.0.0.1:9464 (default: off; the worker listens on nothing)").group("Metrics");
+    w.opt("CLUSFER_METRICS_TOKEN", "metrics-token", "", "optional", "Bearer token /metrics requires (default: none)").rule("secret").group("Metrics");
     w.opt("CLUSFER_INSTALL_ONLY", "install-only", "", "flag", "Install the engines the models need, then exit (to bake images and volumes)").group("Engines");
 
     // -- gateway ---------------------------------------------------------------
@@ -45,6 +47,8 @@ pub fn build() -> Cli {
     g.opt("CLUSFER_MAX_BODY", "max-body", "", "33554432", "Largest request body in bytes (bodies over the NATS payload limit go through the JetStream object store)").rule("int:1024-67108864").group("Gateway");
     g.opt("CLUSFER_AFFINITY", "affinity", "", "on", "Send a conversation's requests to the instance that answered it last, where its prompt is cached").rule("choice:on,off").group("Gateway");
     g.opt("CLUSFER_AFFINITY_WAIT", "affinity-wait", "", "2s", "How long a request waits for that instance to take it before any instance may").group("Gateway");
+    g.opt("CLUSFER_METRICS_LISTEN", "metrics-listen", "", "optional", "Serve /metrics on this address only, e.g. an internal 10.0.0.5:9464 (default: on the API listener)").group("Metrics");
+    g.opt("CLUSFER_METRICS_TOKEN", "metrics-token", "", "optional", "Bearer token /metrics requires (default: none)").rule("secret").group("Metrics");
     g.opt("CLUSFER_GATEWAY_ID", "gateway-id", "", "optional", "Unique id of this gateway instance (default: random)").group("Gateway");
 
     // -- keys ------------------------------------------------------------------

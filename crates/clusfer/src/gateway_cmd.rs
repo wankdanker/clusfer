@@ -33,12 +33,27 @@ pub async fn run(v: &Values) -> Result<(), String> {
     cfg.registry_buckets = v.str("CLUSFER_REGISTRY_BUCKETS").to_string();
     cfg.affinity = v.str("CLUSFER_AFFINITY") == "on";
     cfg.affinity_wait = crate::duration(v, "CLUSFER_AFFINITY_WAIT")?;
+    let metrics_listen = v.str("CLUSFER_METRICS_LISTEN").to_string();
+    cfg.metrics_on_api = metrics_listen.is_empty();
+    cfg.metrics_token = Some(v.str("CLUSFER_METRICS_TOKEN").to_string()).filter(|t| !t.is_empty());
 
     let client = crate::connect(v, "gateway").await?;
     let gw = Gateway::start(client, cfg).await.map_err(|e| e.to_string())?;
     let listen = v.str("CLUSFER_LISTEN");
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("listening on {listen}: {e}"))?;
     tracing::info!(%listen, "serving the OpenAI API");
+    if !metrics_listen.is_empty() {
+        let ml = tokio::net::TcpListener::bind(&metrics_listen)
+            .await
+            .map_err(|e| format!("metrics listener on {metrics_listen}: {e}"))?;
+        tracing::info!(listen = %metrics_listen, "serving metrics");
+        let router = gw.metrics_router();
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(ml, router).await {
+                tracing::warn!(error = %e, "metrics listener stopped");
+            }
+        });
+    }
     axum::serve(listener, gw.router())
         .with_graceful_shutdown(crate::shutdown_signal())
         .await

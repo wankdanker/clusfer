@@ -180,6 +180,8 @@ pub fn command(
             &(max_len * plan.slots).to_string(),
             "--n-gpu-layers",
             gpu_layers,
+            // Prometheus metrics at /metrics, passed through by the worker's metrics listener.
+            "--metrics",
         ]
         .map(String::from),
     );
@@ -282,7 +284,10 @@ mod tests {
             line.starts_with("/bin/llama-server --hf-repo Qwen/Qwen3-0.6B-GGUF:Q8_0 --host 127.0.0.1 --port 9000"),
             "{line}"
         );
-        assert!(line.contains("--alias tiny --parallel 2 --ctx-size 4096 --n-gpu-layers 0 --threads 3"), "{line}");
+        assert!(
+            line.contains("--alias tiny --parallel 2 --ctx-size 4096 --n-gpu-layers 0 --metrics --threads 3"),
+            "{line}"
+        );
         assert!(c.env.contains(&("LLAMA_CACHE".into(), "/data/hf/hub".into())));
         assert!(!c.env.iter().any(|(k, _)| k.contains("VISIBLE")));
         assert_eq!(c.label, "tiny/0");

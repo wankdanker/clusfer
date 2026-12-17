@@ -113,6 +113,10 @@ pub struct Config {
     pub affinity_ttl: Duration,
     /// Most conversations remembered.
     pub affinity_max: usize,
+    /// Serve `/metrics` on the API listener; off when it has its own (see `metrics_router`).
+    pub metrics_on_api: bool,
+    /// A bearer token `/metrics` requires; none: open.
+    pub metrics_token: Option<String>,
 }
 
 impl Config {
@@ -130,6 +134,8 @@ impl Config {
             affinity_wait: Duration::from_secs(2),
             affinity_ttl: Duration::from_secs(1800),
             affinity_max: 100_000,
+            metrics_on_api: true,
+            metrics_token: None,
         }
     }
 }
@@ -262,9 +268,15 @@ impl Gateway {
         &self.cfg
     }
 
+    /// `/metrics` alone, for a listener of its own (internal-only, say).
+    pub fn metrics_router(self: &Arc<Self>) -> Router {
+        Router::new().route("/metrics", get(metrics_text)).with_state(self.clone())
+    }
+
     /// The HTTP API.
     pub fn router(self: &Arc<Self>) -> Router {
         let limit = self.cfg.max_body;
+        let api = if self.cfg.metrics_on_api { self.metrics_router() } else { Router::new() };
         Router::new()
             .route("/v1/models", get(models))
             .route("/v1/models/{*id}", get(model))
@@ -274,10 +286,10 @@ impl Gateway {
             .route("/v1/responses", post(completion))
             .route("/v1/rerank", post(completion))
             .route("/v1/systemone", post(completion))
-            .route("/metrics", get(metrics_text))
             .route("/healthz", get(|| async { "ok" }))
             .layer(DefaultBodyLimit::max(limit))
             .with_state(self.clone())
+            .merge(api)
     }
 
     /// A model's queue, cached for a second.
@@ -451,6 +463,7 @@ impl Request {
 
 impl Drop for Request {
     fn drop(&mut self) {
+        self.gw.metrics.leave(&self.model);
         self.gw.pending.lock().expect("pending").remove(&self.id);
         if let (Some(name), Some(store)) = (self.body_object.take(), self.gw.bodies.clone()) {
             tokio::spawn(async move { proto::bodies::delete(&store, &name).await });
@@ -669,6 +682,7 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         answered: false,
         recorded: false,
     };
+    gw.metrics.enter(&req.model);
 
     // A body too big for one message goes through the object store.
     if job.body.len() > gw.inline_limit {
@@ -827,8 +841,28 @@ async fn model(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Path(id): Pat
     }
 }
 
-async fn metrics_text(State(gw): State<Arc<Gateway>>) -> Response {
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], gw.metrics.render()).into_response()
+async fn metrics_text(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    if let Some(token) = &gw.cfg.metrics_token {
+        let given =
+            headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        if given.map(|g| hash_key(g) != hash_key(token)).unwrap_or(true) {
+            return (StatusCode::UNAUTHORIZED, "metrics need the metrics token\n").into_response();
+        }
+    }
+    let mut models = Vec::new();
+    for (name, s) in gw.model_summaries() {
+        let q = gw.queue(&name).await;
+        models.push(metrics::ModelState {
+            model: name,
+            instances: s.instances,
+            healthy: s.healthy,
+            slots: s.slots,
+            waiting: q.waiting,
+            running: q.running,
+            oldest_seconds: q.oldest_age.as_secs_f64(),
+        });
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], gw.metrics.render_with(&models)).into_response()
 }
 
 #[cfg(test)]

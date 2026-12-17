@@ -48,6 +48,7 @@ pub async fn supervise(spec: Spec, stop: CancellationToken) {
                     status = child.wait() => {
                         let status = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
                         tracing::warn!(instance = %spec.label, %status, "engine exited");
+                        crate::metrics::global().restarted(&spec.label);
                     }
                     _ = stop.cancelled() => {
                         terminate(&mut child, &spec.label).await;

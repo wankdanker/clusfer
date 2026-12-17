@@ -8,6 +8,7 @@ pub mod fit;
 pub mod health;
 pub mod hw;
 pub mod install;
+pub mod metrics;
 pub mod process;
 pub mod pull;
 pub mod spec;
