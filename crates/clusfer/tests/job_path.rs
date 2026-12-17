@@ -166,7 +166,7 @@ fn rand_u64() -> u64 {
 
 fn opts(ack_wait: Duration) -> PullOptions {
     PullOptions {
-        fetch_wait: Duration::from_millis(500),
+        idle_sweep: Duration::from_millis(500),
         drain_timeout: Duration::from_secs(5),
         ack_wait,
         ..Default::default()
@@ -184,7 +184,7 @@ async fn worker(
     let client = async_nats::connect(nats_url).await.unwrap();
     let stop = CancellationToken::new();
     let inst = Instance {
-        model: model.into(),
+        models: vec![model.into()],
         worker: name.into(),
         slots,
         executor: Arc::new(HttpEngine::new(&stub.url)),
@@ -437,7 +437,7 @@ async fn a_gap_in_a_stream_ends_it_with_an_error_event() {
     let id = gw.gw.config().gateway_id.clone();
     let mut sub = client.subscribe(format!("replies.{id}.>")).await.unwrap();
     let subject = sub.next().await.unwrap().subject;
-    let (h, body) = clusfer_proto::Frame::Data("data: {}\n\n".into()).encode(1_000_000);
+    let (h, body) = clusfer_proto::Frame::Data("data: {}\n\n".into()).encode("host-a/tiny/0", 1_000_000);
     client.publish_with_headers(subject, h, body).await.unwrap();
     let mut text = String::new();
     while let Some(Ok(c)) = chunks.next().await {
@@ -668,4 +668,135 @@ async fn models_come_from_the_registry() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("worker a never left: {}", models(&gw).await);
+}
+
+/// Turn `turn` of conversation `convo`: the same system prompt and first message, then
+/// the earlier turns, as an agent resends them.
+async fn converse(gw: &Gw, model: &str, convo: &str, turn: usize) -> (u16, reqwest::header::HeaderMap, Value) {
+    let mut messages = vec![
+        json!({"role": "system", "content": "You are a coding agent."}),
+        json!({"role": "user", "content": format!("conversation {convo}")}),
+    ];
+    for t in 1..=turn {
+        messages.push(json!({"role": "assistant", "content": format!("answer {t}")}));
+        messages.push(json!({"role": "user", "content": format!("follow-up {t}")}));
+    }
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", gw.url))
+        .bearer_auth(KEY)
+        .json(&json!({"model": model, "messages": messages}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    (status, headers, resp.json().await.unwrap_or(Value::Null))
+}
+
+fn header<'a>(h: &'a reqwest::header::HeaderMap, name: &str) -> &'a str {
+    h.get(name).map(|v| v.to_str().unwrap()).unwrap_or("")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conversation_sticks_to_the_instance_that_answered_it() {
+    setup();
+    let Some(server) = nats() else { return };
+    let mut stops = Vec::new();
+    let mut engines = Vec::new();
+    for name in ["a", "b", "c"] {
+        let e = stub(Mode::Ok, name).await;
+        stops.push(worker(&server.url(), "m", &format!("{name}/m/0"), &e, 2, Duration::from_secs(30)).await);
+        engines.push(e);
+    }
+    wait_for_consumer(&server.url(), "m").await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "m").await;
+    for _ in 0..100 {
+        if gw.gw.model_summaries().get("m").is_some_and(|s| s.healthy == 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for convo in ["one", "two", "three"] {
+        let (status, h, body) = converse(&gw, "m", convo, 0).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(header(&h, "x-clusfer-affinity"), "new");
+        let first = header(&h, "x-clusfer-worker").to_string();
+        for turn in 1..=4 {
+            let (status, h, body) = converse(&gw, "m", convo, turn).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(header(&h, "x-clusfer-affinity"), "pinned", "conversation {convo}, turn {turn}");
+            assert_eq!(header(&h, "x-clusfer-worker"), first, "conversation {convo}, turn {turn}");
+        }
+    }
+    let metrics = reqwest::get(format!("{}/metrics", gw.url)).await.unwrap().text().await.unwrap();
+    assert!(metrics.contains(r#"clusfer_affinity_total{model="m",placement="pinned"} 12"#), "{metrics}");
+    assert!(metrics.contains(r#"clusfer_affinity_total{model="m",placement="new"} 3"#), "{metrics}");
+
+    // Its instance leaves: the conversation goes to the shared queue, and sticks to the new one.
+    let (_, h, _) = converse(&gw, "m", "one", 5).await;
+    let owner = header(&h, "x-clusfer-worker").to_string();
+    let i = ["a/m/0", "b/m/0", "c/m/0"].iter().position(|w| *w == owner).unwrap();
+    stops[i].cancel();
+    for _ in 0..100 {
+        if gw.gw.model_summaries().get("m").is_some_and(|s| s.instances == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, h, _) = converse(&gw, "m", "one", 6).await;
+    assert_eq!(status, 200);
+    assert_eq!(header(&h, "x-clusfer-affinity"), "new");
+    let next = header(&h, "x-clusfer-worker").to_string();
+    assert_ne!(next, owner);
+    let (_, h, _) = converse(&gw, "m", "one", 7).await;
+    assert_eq!((header(&h, "x-clusfer-affinity"), header(&h, "x-clusfer-worker")), ("pinned", next.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_pinned_to_a_busy_instance_moves_on() {
+    setup();
+    let Some(server) = nats() else { return };
+    // The slow instance starts alone, so it answers the conversation first.
+    let slow = stub(Mode::Sleep(Duration::from_secs(2)), "slow").await;
+    let _s = worker(&server.url(), "m", "slow/m/0", &slow, 1, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "m").await;
+    let gw = gateway(&server.url(), |c| c.affinity_wait = Duration::from_millis(500)).await;
+    wait_for_model(&gw, "m").await;
+    let (_, h, _) = converse(&gw, "m", "busy", 0).await;
+    assert_eq!(header(&h, "x-clusfer-worker"), "slow/m/0");
+
+    let fast = stub(Mode::Ok, "fast").await;
+    let _f = worker(&server.url(), "m", "fast/m/0", &fast, 1, Duration::from_secs(30)).await;
+    for _ in 0..100 {
+        if gw.gw.model_summaries().get("m").is_some_and(|s| s.healthy == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Two turns at once: both are pinned to the slow instance, which has one slot. One
+    // waits there for the affinity wait, then moves to the fast instance.
+    let started = Instant::now();
+    let (a, b) = tokio::join!(converse(&gw, "m", "busy", 1), converse(&gw, "m", "busy", 1));
+    let mut got: Vec<(String, String)> = [a, b]
+        .iter()
+        .map(|(s, h, body)| {
+            assert_eq!(*s, 200, "{body}");
+            (header(h, "x-clusfer-affinity").to_string(), header(h, "x-clusfer-worker").to_string())
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![("moved".into(), "fast/m/0".into()), ("pinned".into(), "slow/m/0".into())],
+        "after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(fast.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        slow.hits.load(Ordering::SeqCst),
+        2,
+        "the first turn and the pinned one; the moved one did not run there"
+    );
 }

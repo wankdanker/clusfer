@@ -112,6 +112,8 @@ over the file.
 | `CLUSFER_KEYS_FILE` | gateway | File of `key_id = sha256` lines; `clusfer keys add <id>` makes a key and its line |
 | `CLUSFER_REQUEST_TIMEOUT` | gateway | Longest a request may queue and run (default `300s`) |
 | `CLUSFER_MAX_QUEUE_AGE` | gateway | 429 once a model's oldest waiting job is older than this (default `120s`) |
+| `CLUSFER_AFFINITY` | gateway | `on` (default) or `off`: send a conversation to the instance that has its prompt cached |
+| `CLUSFER_AFFINITY_WAIT` | gateway | How long a request waits for that instance before any instance may take it (default `2s`) |
 
 ### Model specs
 
@@ -166,6 +168,24 @@ already has part of the answer, so a failure ends the stream with an error event
 worker died; it sends a ping every 10 s while the engine is quiet) ends it the same way. Token
 usage is counted from the stream's usage chunk (llama.cpp sends one; OpenAI-style engines when
 asked with `stream_options.include_usage`).
+
+### Session affinity
+
+Engines keep recent prompts cached: llama.cpp per slot (picking the slot whose prompt matches
+best), vLLM across requests. Agents resend the whole conversation every turn, so the instance
+that answered the last turn can skip most of the next one's prefill. The gateway remembers which
+instance answered each conversation and sends its next request to that instance's own queue
+(`jobs.<model>.<pin>`); every instance pulls from its own queue before the shared one.
+
+A conversation is recognised by, in order: an `X-Session-Affinity` header, OpenAI's
+`prompt_cache_key` field, or a hash of the start of the prompt (for chat, the messages through
+the first user message; for `/v1/completions`, the first 4096 characters), so clients need no
+setup. If the instance has not taken the request within `CLUSFER_AFFINITY_WAIT` (it is busy),
+the request moves to the shared queue and any instance takes it; one that is unhealthy or gone is
+not used at all. Each answer carries `x-clusfer-affinity`: `pinned`, `moved`, `new` (no instance
+known yet) or `none` (no key, such as embeddings), and `/metrics` counts them per model
+(`clusfer_affinity_total`). The map is per gateway (30 minutes, 100,000 conversations); with
+several gateways behind a load balancer each learns its own.
 
 When a client hangs up, streaming or not, the gateway cancels its job: it is removed from the
 queue if no worker has it yet, and otherwise the worker closes the engine's connection, which
@@ -234,8 +254,11 @@ home-b/tiny/0  passing  unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M  llamacpp  cpu
 ## How it works
 
 Each request is one JetStream message on `jobs.<model>`, in a work-queue stream `JOBS`; every
-worker serving a model shares one durable pull consumer, `w-<model>`. A worker fetches only as
-many jobs as it has free slots, so fast and slow machines balance themselves. It posts the body to
+worker serving a model shares one durable pull consumer, `w-<model>`, and each instance also has
+its own, `p-<model>-<pin>`, for requests pinned to it. The stream republishes each job's headers
+on `notify.<subject>`, which wakes idle instances; they then take jobs, their own queue first,
+only as many as they have free slots, so fast and slow machines balance themselves. A worker says
+when it takes a job, so a pinned job is moved only if nobody has it. It posts the body to
 its engine, publishes the engine's status and body to the gateway's reply subject (or, for a
 streamed answer, a start frame, the chunks and an end frame), then acknowledges the job. A gateway
 whose client went away publishes on `cancel.<job id>`. Subjects, headers and stream settings are all in `crates/clusfer-proto`.
@@ -280,8 +303,7 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
    image, an install script.
 4. ~~Streamed replies and cancellation on disconnect~~ (done). Still to do: large bodies through
    the JetStream object store.
-5. Session affinity: send a conversation's requests to the instance that already holds its
-   prompt in cache.
+5. ~~Session affinity~~ (done): a conversation goes to the instance that holds its prompt in cache.
 6. LoRA adapters, each served under its own model name.
 
 ## License

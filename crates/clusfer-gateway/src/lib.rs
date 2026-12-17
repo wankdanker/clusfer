@@ -9,6 +9,7 @@
 //! Which models exist comes from the Lictor registry, where every worker registers each
 //! engine instance it runs: `/v1/models` lists the models with at least one healthy instance.
 
+mod affinity;
 mod metrics;
 
 use async_nats::jetstream::{self, stream::Stream};
@@ -104,6 +105,14 @@ pub struct Config {
     pub registry_namespace: String,
     /// Lictor bucket prefix.
     pub registry_buckets: String,
+    /// Send a conversation's requests to the instance that answered it last.
+    pub affinity: bool,
+    /// How long a pinned request waits for its instance to take it before any instance may.
+    pub affinity_wait: Duration,
+    /// How long a conversation is remembered after its last request.
+    pub affinity_ttl: Duration,
+    /// Most conversations remembered.
+    pub affinity_max: usize,
 }
 
 impl Config {
@@ -117,6 +126,10 @@ impl Config {
             stream_replicas: 1,
             registry_namespace: registry::DEFAULT_NAMESPACE.into(),
             registry_buckets: registry::DEFAULT_BUCKET_PREFIX.into(),
+            affinity: true,
+            affinity_wait: Duration::from_secs(2),
+            affinity_ttl: Duration::from_secs(1800),
+            affinity_max: 100_000,
         }
     }
 }
@@ -141,16 +154,14 @@ pub struct Gateway {
     queue_cache: Mutex<HashMap<String, (Instant, QueueInfo)>>,
     /// The registry catalog, once its buckets exist (the first worker creates them).
     observer: Arc<OnceLock<Observer>>,
+    affinity: affinity::Affinity,
 }
 
 impl Gateway {
     /// Create the stream if needed and start listening for replies.
     pub async fn start(client: async_nats::Client, cfg: Config) -> Result<Arc<Gateway>, GatewayError> {
         let js = jetstream::new(client.clone());
-        let stream = js
-            .get_or_create_stream(proto::stream_config(cfg.stream_replicas))
-            .await
-            .map_err(|e| GatewayError::Nats(e.to_string()))?;
+        let stream = proto::queue::ensure_stream(&js, cfg.stream_replicas).await.map_err(GatewayError::Nats)?;
         let mut replies = client
             .subscribe(proto::reply_wildcard(&cfg.gateway_id))
             .await
@@ -209,11 +220,12 @@ impl Gateway {
             client,
             js,
             stream,
-            cfg,
             pending,
             metrics: Metrics::default(),
             queue_cache: Mutex::default(),
             observer,
+            affinity: affinity::Affinity::new(cfg.affinity_ttl, cfg.affinity_max),
+            cfg,
         }))
     }
 
@@ -279,9 +291,28 @@ fn error(status: StatusCode, kind: &str, message: &str) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-#[derive(serde::Deserialize)]
-struct RequestHead {
-    model: Option<String>,
+/// Where a request went, for the `x-clusfer-affinity` header and the metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// Affinity is off, or the request has no key (embeddings, an empty chat).
+    None,
+    /// No instance known for its key yet (or that one is gone): the shared queue.
+    New,
+    /// Sent to the instance that answered its conversation last.
+    Pinned,
+    /// That instance did not take it in time, so it moved to the shared queue.
+    Moved,
+}
+
+impl Placement {
+    fn as_str(self) -> &'static str {
+        match self {
+            Placement::None => "none",
+            Placement::New => "new",
+            Placement::Pinned => "pinned",
+            Placement::Moved => "moved",
+        }
+    }
 }
 
 /// One request from publishing to its last byte. However it ends, its pending entry goes;
@@ -295,6 +326,13 @@ struct Request {
     started: Instant,
     /// The job's stream sequence, once queued.
     seq: Option<u64>,
+    /// The first worker to answer the job; anything from another one is a duplicate.
+    owner: Option<String>,
+    /// Duplicates already told to stop.
+    cancelled: std::collections::HashSet<String>,
+    /// The conversation key, for affinity.
+    affinity_key: Option<u128>,
+    placement: Placement,
     /// A whole reply or a stream's end arrived.
     answered: bool,
     /// Counted in the metrics.
@@ -302,17 +340,83 @@ struct Request {
 }
 
 impl Request {
-    /// Count the request and log its usage line.
-    fn record(&mut self, status: u16, usage: Option<(u64, u64)>, worker: &str, engine_ms: u64, streamed: bool) {
+    /// Count the request and log its usage line; a success also teaches affinity.
+    fn record(&mut self, status: u16, usage: Option<(u64, u64)>, engine_ms: u64, streamed: bool) {
         self.recorded = true;
+        let worker = self.owner.clone().unwrap_or_default();
         self.gw.metrics.record(&self.key_id, &self.model, status, usage, self.started.elapsed());
+        self.gw.metrics.placement(&self.model, self.placement.as_str());
+        if (200..300).contains(&status)
+            && let Some(key) = self.affinity_key
+            && !worker.is_empty()
+        {
+            self.gw.affinity.put(key, &worker);
+        }
         tracing::info!(
             target: "clusfer::usage",
             job = %self.id, key = %self.key_id, model = %self.model, status, worker, streamed,
+            affinity = self.placement.as_str(),
             engine_ms, total_ms = self.started.elapsed().as_millis() as u64,
             prompt_tokens = usage.map(|u| u.0).unwrap_or(0), completion_tokens = usage.map(|u| u.1).unwrap_or(0),
             "request"
         );
+    }
+
+    /// `true` if `msg` is from the job's worker; a second worker running the same job is told
+    /// to stop. The owner is the first worker to answer (a whole reply or a stream's start):
+    /// a worker that took the job and handed it back for a retry never owned it.
+    fn is_owners(&mut self, msg: &ReplyMsg) -> bool {
+        let w = msg.worker();
+        match &self.owner {
+            None => {
+                if !matches!(msg, ReplyMsg::Accepted { .. }) {
+                    self.owner = Some(w.to_string());
+                }
+                true
+            }
+            Some(o) if o == w || w.is_empty() => true,
+            Some(o) => {
+                if self.cancelled.insert(w.to_string()) {
+                    tracing::info!(job = %self.id, owner = %o, duplicate = w, "a second worker took the job; stopping it");
+                    let (client, subject, worker) =
+                        (self.gw.client.clone(), proto::cancel_subject(&self.id), w.to_string());
+                    tokio::spawn(async move {
+                        let _ = client.publish(subject, Bytes::from(worker)).await;
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    /// A pinned job nobody has taken goes to the shared queue. Deleting it from the stream
+    /// first means a worker cannot be handed it at the same time; if the delete fails, a
+    /// worker already has it.
+    async fn move_to_shared(&mut self, job: &Job) -> bool {
+        let Some(seq) = self.seq else { return false };
+        if !matches!(self.gw.stream.delete_message(seq).await, Ok(true)) {
+            return false;
+        }
+        let mut h = job.headers();
+        h.insert(proto::header::NATS_MSG_ID, format!("{}-moved", job.id).as_str());
+        let published =
+            match self.gw.js.publish_with_headers(proto::job_subject(&self.model), h, job.body.clone()).await {
+                Ok(ack) => ack.await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+        match published {
+            Ok(ack) => {
+                self.seq = Some(ack.sequence);
+                self.placement = Placement::Moved;
+                tracing::debug!(job = %self.id, "its instance did not take it in time; moved to the shared queue");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(job = %self.id, error = %e, "could not move the job to the shared queue");
+                self.seq = None;
+                false
+            }
+        }
     }
 }
 
@@ -321,7 +425,7 @@ impl Drop for Request {
         self.gw.pending.lock().expect("pending").remove(&self.id);
         if !self.recorded {
             // nginx's "client closed request".
-            self.record(499, None, "", 0, false);
+            self.record(499, None, 0, false);
         }
         if self.answered {
             return;
@@ -337,19 +441,24 @@ impl Drop for Request {
     }
 }
 
-fn reply_response(id: &str, reply: Reply) -> Response {
+fn reply_response(req: &Request, reply: Reply) -> Response {
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp = (status, reply.body).into_response();
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&reply.content_type) {
         h.insert(header::CONTENT_TYPE, v);
     }
-    if let Ok(v) = HeaderValue::from_str(&reply.worker) {
+    h.insert("x-clusfer-engine-ms", HeaderValue::from(reply.engine_ms));
+    common_headers(h, req);
+    resp
+}
+
+fn common_headers(h: &mut HeaderMap, req: &Request) {
+    if let Some(Ok(v)) = req.owner.as_deref().map(HeaderValue::from_str) {
         h.insert("x-clusfer-worker", v);
     }
-    h.insert("x-clusfer-engine-ms", HeaderValue::from(reply.engine_ms));
-    h.insert("x-clusfer-job-id", HeaderValue::from_str(id).expect("ulid is ascii"));
-    resp
+    h.insert("x-clusfer-job-id", HeaderValue::from_str(&req.id).expect("ulid is ascii"));
+    h.insert("x-clusfer-affinity", HeaderValue::from_static(req.placement.as_str()));
 }
 
 /// An error event for a stream that broke off, in the shape OpenAI sends mid-stream.
@@ -364,7 +473,6 @@ struct Streaming {
     rx: mpsc::UnboundedReceiver<ReplyMsg>,
     req: Request,
     next_seq: u64,
-    worker: String,
     status: u16,
     usage: metrics::SseUsage,
     done: bool,
@@ -382,8 +490,13 @@ impl Streaming {
                 Ok(None) => return self.fail("the reply stream closed"),
                 Err(_) => return self.fail("the worker went silent mid-stream"),
             };
-            let ReplyMsg::Frame(seq, frame) = msg else {
-                return self.fail("a whole reply arrived mid-stream");
+            if !self.req.is_owners(&msg) {
+                continue;
+            }
+            let (seq, frame) = match msg {
+                ReplyMsg::Frame { seq, frame, .. } => (seq, frame),
+                ReplyMsg::Accepted { .. } => continue,
+                ReplyMsg::Whole(_) => return self.fail("a whole reply arrived mid-stream"),
             };
             if seq != self.next_seq {
                 return self.fail(&format!("lost part of the stream (frame {seq}, expected {})", self.next_seq));
@@ -399,8 +512,8 @@ impl Streaming {
                 Frame::End { error, engine_ms } => {
                     self.done = true;
                     self.req.answered = true;
-                    let (status, worker) = (if error.is_some() { 502 } else { self.status }, self.worker.clone());
-                    self.req.record(status, self.usage.get(), &worker, engine_ms, true);
+                    let status = if error.is_some() { 502 } else { self.status };
+                    self.req.record(status, self.usage.get(), engine_ms, true);
                     return error.map(|e| error_event(&format!("the stream broke off: {e}")));
                 }
             }
@@ -408,19 +521,20 @@ impl Streaming {
     }
 
     fn fail(&mut self, message: &str) -> Option<Bytes> {
-        tracing::warn!(job = %self.req.id, worker = %self.worker, message, "stream failed");
+        tracing::warn!(job = %self.req.id, worker = ?self.req.owner, message, "stream failed");
         self.done = true;
-        let worker = self.worker.clone();
-        self.req.record(502, self.usage.get(), &worker, 0, true);
+        self.req.record(502, self.usage.get(), 0, true);
         Some(error_event(message))
     }
 }
 
-fn stream_response(id: &str, status: u16, content_type: &str, worker: &str, state: Streaming) -> Response {
+fn stream_response(status: u16, content_type: &str, state: Streaming) -> Response {
+    let mut resp = Response::new(axum::body::Body::empty());
+    common_headers(resp.headers_mut(), &state.req);
     let body = futures::stream::unfold(state, |mut s| async move {
         s.next().await.map(|b| (Ok::<_, std::convert::Infallible>(b), s))
     });
-    let mut resp = Response::new(axum::body::Body::from_stream(body));
+    *resp.body_mut() = axum::body::Body::from_stream(body);
     *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(content_type) {
@@ -429,10 +543,6 @@ fn stream_response(id: &str, status: u16, content_type: &str, worker: &str, stat
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     // Ask nginx-style proxies in front not to buffer the stream.
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    if let Ok(v) = HeaderValue::from_str(worker) {
-        h.insert("x-clusfer-worker", v);
-    }
-    h.insert("x-clusfer-job-id", HeaderValue::from_str(id).expect("ulid is ascii"));
     resp
 }
 
@@ -441,11 +551,11 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
     let Some(key_id) = gw.cfg.auth.check(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
     };
-    let head: RequestHead = match serde_json::from_slice(&body) {
-        Ok(h) => h,
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("body is not JSON: {e}")),
     };
-    let Some(model) = head.model else {
+    let Some(model) = value["model"].as_str().map(str::to_string) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request_error", "the body names no model");
     };
     if proto::validate_model(&model).is_err() {
@@ -453,7 +563,8 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
     }
     // Known while any worker has it registered, healthy or not: a model whose engines are
     // loading or restarting queues its requests rather than failing them.
-    let summaries = gw.model_summaries();
+    let instances = gw.instances();
+    let summaries = registry::summarize(&instances);
     let Some(summary) = summaries.get(&model) else {
         return error(StatusCode::NOT_FOUND, "invalid_request_error", &format!("no worker serves model '{model}'"));
     };
@@ -477,9 +588,25 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         return r;
     }
 
+    // Affinity: the instance that answered this conversation last, if it is still healthy.
+    let affinity_key = if gw.cfg.affinity { affinity::key(&model, uri.path(), &headers, &value) } else { None };
+    let pinned = affinity_key.and_then(|k| gw.affinity.get(k)).filter(|w| {
+        instances.iter().any(|i| {
+            registry::model_of(i) == Some(model.as_str())
+                && i.metadata.get(registry::meta::WORKER) == Some(w)
+                && registry::is_healthy(i.status)
+        })
+    });
+    let placement = match (&affinity_key, &pinned) {
+        (None, _) => Placement::None,
+        (Some(_), None) => Placement::New,
+        (Some(_), Some(_)) => Placement::Pinned,
+    };
+
     let id = ulid::Ulid::new().to_string();
     let job = Job {
         id: id.clone(),
+        model: model.clone(),
         path: uri.path().to_string(),
         reply_to: proto::reply_subject(&gw.cfg.gateway_id, &id),
         deadline_ms: proto::now_ms() + gw.cfg.request_timeout.as_millis() as u64,
@@ -500,12 +627,19 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         model: model.clone(),
         started,
         seq: None,
+        owner: None,
+        cancelled: Default::default(),
+        affinity_key,
+        placement,
         answered: false,
         recorded: false,
     };
 
-    let published = match gw.js.publish_with_headers(proto::job_subject(&model), job.headers(), job.body.clone()).await
-    {
+    let subject = match &pinned {
+        Some(w) => proto::pin_subject(&model, &proto::pin_token(w)),
+        None => proto::job_subject(&model),
+    };
+    let published = match gw.js.publish_with_headers(subject, job.headers(), job.body.clone()).await {
         Ok(ack) => ack.await.map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
@@ -513,41 +647,54 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         Ok(ack) => req.seq = Some(ack.sequence),
         Err(e) => {
             tracing::warn!(job = %id, error = %e, "could not queue the job");
-            req.record(503, None, "", 0, false);
+            req.record(503, None, 0, false);
             return error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "could not queue the request");
         }
     }
 
     // Wait a little past the deadline: a worker that dropped the job for lateness says so.
-    let first = match tokio::time::timeout(gw.cfg.request_timeout + Duration::from_secs(2), rx.recv()).await {
-        Ok(Some(m)) => m,
-        _ => {
-            req.record(504, None, "", 0, false);
-            return error(StatusCode::GATEWAY_TIMEOUT, "timeout", "no reply before the deadline");
+    let deadline = tokio::time::Instant::now() + gw.cfg.request_timeout + Duration::from_secs(2);
+    let mut move_at = pinned.is_some().then(|| tokio::time::Instant::now() + gw.cfg.affinity_wait);
+    let first = loop {
+        let wake = move_at.map_or(deadline, |m| m.min(deadline));
+        match tokio::time::timeout_at(wake, rx.recv()).await {
+            Ok(Some(msg)) => {
+                if !req.is_owners(&msg) {
+                    continue;
+                }
+                if matches!(msg, ReplyMsg::Accepted { .. }) {
+                    move_at = None;
+                    continue;
+                }
+                break Some(msg);
+            }
+            Ok(None) => break None,
+            Err(_) if move_at.is_some_and(|m| m <= tokio::time::Instant::now()) => {
+                move_at = None;
+                req.move_to_shared(&job).await;
+            }
+            Err(_) => break None,
         }
+    };
+    let Some(first) = first else {
+        req.record(504, None, 0, false);
+        return error(StatusCode::GATEWAY_TIMEOUT, "timeout", "no reply before the deadline");
     };
     match first {
         ReplyMsg::Whole(reply) => {
             req.answered = true;
-            req.record(reply.status, metrics::usage(&reply.body), &reply.worker, reply.engine_ms, false);
-            reply_response(&id, reply)
+            req.record(reply.status, metrics::usage(&reply.body), reply.engine_ms, false);
+            reply_response(&req, reply)
         }
-        ReplyMsg::Frame(0, Frame::Start { status, content_type, worker }) => {
-            let state = Streaming {
-                rx,
-                req,
-                next_seq: 1,
-                worker: worker.clone(),
-                status,
-                usage: metrics::SseUsage::default(),
-                done: false,
-            };
-            stream_response(&id, status, &content_type, &worker, state)
+        ReplyMsg::Frame { seq: 0, frame: Frame::Start { status, content_type }, .. } => {
+            let state = Streaming { rx, req, next_seq: 1, status, usage: metrics::SseUsage::default(), done: false };
+            stream_response(status, &content_type, state)
         }
-        ReplyMsg::Frame(seq, _) => {
-            req.record(502, None, "", 0, true);
+        ReplyMsg::Frame { seq, .. } => {
+            req.record(502, None, 0, true);
             error(StatusCode::BAD_GATEWAY, "server_error", &format!("the reply began with frame {seq}, not its start"))
         }
+        ReplyMsg::Accepted { .. } => unreachable!("handled above"),
     }
 }
 

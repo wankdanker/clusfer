@@ -364,7 +364,7 @@ pub fn start(
         });
         tracing::info!(instance = %p.label(), engine = %p.kind, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %base, "instance planned");
         started.instances.push(Instance {
-            model: p.model.clone(),
+            models: vec![p.model.clone()],
             worker,
             slots: p.slots,
             executor: Arc::new(HttpEngine::new(base)),

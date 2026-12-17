@@ -1,7 +1,7 @@
 //! A model's queue, as JetStream sees it.
 
-use crate::{consumer_name, header, job_subject, now_ms};
-use async_nats::jetstream::stream::Stream;
+use crate::{consumer_name, header, job_subject, now_ms, republish, stream_config};
+use async_nats::jetstream::{self, stream::Stream};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -49,4 +49,17 @@ pub async fn queue_info(stream: &Stream, model: &str) -> QueueInfo {
             .unwrap_or(Duration::ZERO);
     }
     q
+}
+
+/// The `JOBS` stream, created if missing. A stream made by clusfer 0.1 gets the job
+/// notifications turned on; nothing else in an existing stream's settings is changed.
+pub async fn ensure_stream(js: &jetstream::Context, replicas: usize) -> Result<Stream, String> {
+    let mut stream = js.get_or_create_stream(stream_config(replicas)).await.map_err(|e| e.to_string())?;
+    let mut config = stream.cached_info().config.clone();
+    if config.republish.as_ref() != Some(&republish()) {
+        config.republish = Some(republish());
+        js.update_stream(config).await.map_err(|e| format!("turning on job notifications: {e}"))?;
+        stream = js.get_stream(crate::STREAM).await.map_err(|e| e.to_string())?;
+    }
+    Ok(stream)
 }

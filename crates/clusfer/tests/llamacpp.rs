@@ -146,6 +146,31 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
     assert!(text.contains("\"usage\""), "{text}");
 
+    // Affinity: a conversation's next turn goes to the instance that answered it, which
+    // still has its prompt cached, so llama.cpp reuses it (timings.cache_n).
+    let system = "You are a careful assistant. ".repeat(40);
+    let turn = |messages: Value| {
+        client
+            .post(format!("{gw}/v1/chat/completions"))
+            .bearer_auth(KEY)
+            .json(&json!({"model": "tiny", "max_tokens": 8, "messages": messages}))
+            .send()
+    };
+    let first = json!([{"role": "system", "content": system}, {"role": "user", "content": "Name a colour"}]);
+    let r1 = turn(first.clone()).await.unwrap();
+    let w1 = r1.headers()["x-clusfer-worker"].to_str().unwrap().to_string();
+    assert_eq!(r1.headers()["x-clusfer-affinity"], "new");
+    let b1: Value = r1.json().await.unwrap();
+    let mut second = first.as_array().unwrap().clone();
+    second.push(b1["choices"][0]["message"].clone());
+    second.push(json!({"role": "user", "content": "And another"}));
+    let r2 = turn(Value::Array(second)).await.unwrap();
+    assert_eq!(r2.headers()["x-clusfer-affinity"], "pinned");
+    assert_eq!(r2.headers()["x-clusfer-worker"].to_str().unwrap(), w1);
+    let b2: Value = r2.json().await.unwrap();
+    let cached = b2["timings"]["cache_n"].as_u64().unwrap_or(0);
+    assert!(cached > 100, "expected the first turn's prompt to be reused: {}", b2["timings"]);
+
     // Both workers serve once both are loaded.
     let mut seen = std::collections::BTreeSet::new();
     let deadline = Instant::now() + Duration::from_secs(180);

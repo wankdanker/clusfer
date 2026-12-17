@@ -42,6 +42,8 @@ pub fn build() -> Cli {
     g.opt("CLUSFER_REQUEST_TIMEOUT", "request-timeout", "", "300s", "Longest a request may queue and run").group("Gateway");
     g.opt("CLUSFER_MAX_QUEUE_AGE", "max-queue-age", "", "120s", "Answer 429 once a model's oldest waiting job is older than this").group("Gateway");
     g.opt("CLUSFER_MAX_BODY", "max-body", "", "4194304", "Largest request body in bytes").rule("int:1024-67108864").group("Gateway");
+    g.opt("CLUSFER_AFFINITY", "affinity", "", "on", "Send a conversation's requests to the instance that answered it last, where its prompt is cached").rule("choice:on,off").group("Gateway");
+    g.opt("CLUSFER_AFFINITY_WAIT", "affinity-wait", "", "2s", "How long a request waits for that instance to take it before any instance may").group("Gateway");
     g.opt("CLUSFER_GATEWAY_ID", "gateway-id", "", "optional", "Unique id of this gateway instance (default: random)").group("Gateway");
 
     // -- keys ------------------------------------------------------------------

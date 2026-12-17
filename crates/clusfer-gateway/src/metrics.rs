@@ -16,6 +16,8 @@ struct Counts {
 #[derive(Default)]
 pub struct Metrics {
     by: Mutex<BTreeMap<(String, String, u16), Counts>>,
+    /// Requests per model and affinity placement (none, new, pinned, moved).
+    placements: Mutex<BTreeMap<(String, &'static str), u64>>,
 }
 
 impl Metrics {
@@ -30,9 +32,17 @@ impl Metrics {
         }
     }
 
+    pub fn placement(&self, model: &str, placement: &'static str) {
+        *self.placements.lock().expect("metrics").entry((model.to_string(), placement)).or_default() += 1;
+    }
+
     pub fn render(&self) -> String {
         let by = self.by.lock().expect("metrics");
         let mut out = String::new();
+        out.push_str("# TYPE clusfer_affinity_total counter\n");
+        for ((m, p), n) in self.placements.lock().expect("metrics").iter() {
+            let _ = writeln!(out, "clusfer_affinity_total{{model=\"{}\",placement=\"{p}\"}} {n}", esc(m));
+        }
         let lbl = |k: &str, m: &str, s: u16| format!("key=\"{}\",model=\"{}\",status=\"{s}\"", esc(k), esc(m));
         out.push_str("# TYPE clusfer_requests_total counter\n");
         for ((k, m, s), c) in by.iter() {

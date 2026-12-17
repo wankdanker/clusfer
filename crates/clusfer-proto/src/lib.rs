@@ -1,10 +1,13 @@
 //! The clusfer wire protocol.
 //!
-//! A request becomes one JetStream message on `jobs.<model>`; the worker that
-//! runs it answers on the job's reply subject with core-NATS messages: one
-//! [`Reply`] for a whole answer, or a sequence of [`Frame`]s (start, data...,
-//! end) when the engine streams (server-sent events). A gateway whose client
-//! went away publishes on `cancel.<job id>` so the worker stops the engine.
+//! A request becomes one JetStream message on `jobs.<model>` (any instance of the
+//! model), or on `jobs.<model>.<pin>` (one instance, for session affinity). The
+//! stream republishes each job's headers on `notify.<subject>`, which wakes idle
+//! workers. The worker that takes a job says so ([`ReplyMsg::Accepted`]), then
+//! answers on the job's reply subject with core-NATS messages: one [`Reply`] for
+//! a whole answer, or a sequence of [`Frame`]s (start, data..., end) when the
+//! engine streams (server-sent events). A gateway whose client went away
+//! publishes on `cancel.<job id>` so the worker stops the engine.
 //! The HTTP body passes through untouched in both directions; everything else
 //! rides in headers. Every subject, header and stream setting is defined here
 //! and nowhere else.
@@ -23,6 +26,8 @@ pub const STREAM: &str = "JOBS";
 pub const JOBS_PREFIX: &str = "jobs";
 /// Subject prefix of replies: `replies.<gateway id>.<job id>`.
 pub const REPLIES_PREFIX: &str = "replies";
+/// Prefix the stream republishes each job's headers under: `notify.jobs.<model>[.<pin>]`.
+pub const NOTIFY_PREFIX: &str = "notify";
 /// Subject prefix of cancellations: `cancel.<job id>`.
 pub const CANCEL_PREFIX: &str = "cancel";
 /// Object store for bodies too large to go inline (not yet used by the MVP).
@@ -48,7 +53,11 @@ pub mod header {
     pub const ENGINE_MS: &str = "Clusfer-Engine-Ms";
     /// Passed through in both directions.
     pub const CONTENT_TYPE: &str = "Content-Type";
-    /// On streamed replies: `start`, `data`, `ping` or `end`. Absent on a whole [`Reply`](super::Reply).
+    /// The public model name the request asked for (picks a LoRA adapter on engines that
+    /// serve several names).
+    pub const MODEL: &str = "Clusfer-Model";
+    /// On streamed replies: `start`, `data`, `ping` or `end`; `accepted` when a worker takes
+    /// a job. Absent on a whole [`Reply`](super::Reply).
     pub const FRAME: &str = "Clusfer-Frame";
     /// On streamed replies: 0 for `start`, then one more per frame, so a gap is noticed.
     pub const SEQ: &str = "Clusfer-Seq";
@@ -82,6 +91,11 @@ pub mod limits {
     pub const STREAM_IDLE: Duration = Duration::from_secs(45);
     /// A worker gives up on an engine that sends nothing for this long mid-stream.
     pub const ENGINE_IDLE: Duration = Duration::from_secs(300);
+    /// Pinned consumers nobody has pulled from in this long are removed by the server.
+    pub const PIN_INACTIVE: Duration = Duration::from_secs(3600);
+    /// An idle worker checks its queues this often even without a notification (a job
+    /// offered again after a retry delay sends none).
+    pub const IDLE_SWEEP: Duration = Duration::from_secs(2);
     /// Largest data frame; a bigger engine chunk is split (NATS's default payload limit is 1 MiB).
     pub const MAX_FRAME: usize = 256 * 1024;
 }
@@ -112,6 +126,26 @@ pub fn model_token(model: &str) -> String {
 /// The subject jobs for `model` are published on.
 pub fn job_subject(model: &str) -> String {
     format!("{JOBS_PREFIX}.{}", model_token(model))
+}
+
+/// The pin of an engine instance: a subject token derived from its unique worker name.
+pub fn pin_token(worker: &str) -> String {
+    format!("{:016x}", registry::fnv1a(worker.as_bytes()))
+}
+
+/// The subject jobs for one instance of `model` are published on.
+pub fn pin_subject(model: &str, pin: &str) -> String {
+    format!("{}.{pin}", job_subject(model))
+}
+
+/// The pull consumer of one instance's own queue for `model`.
+pub fn pin_consumer_name(model: &str, pin: &str) -> String {
+    format!("p-{}-{pin}", model_token(model))
+}
+
+/// The subject the stream republishes a job's headers on.
+pub fn notify_subject(job_subject: &str) -> String {
+    format!("{NOTIFY_PREFIX}.{job_subject}")
 }
 
 /// The durable pull consumer every worker serving `model` shares.
@@ -149,7 +183,17 @@ pub fn stream_config(replicas: usize) -> stream::Config {
         num_replicas: replicas.max(1),
         duplicate_window: limits::DUPLICATE_WINDOW,
         max_age: limits::MAX_AGE,
+        republish: Some(republish()),
         ..Default::default()
+    }
+}
+
+/// Each job's headers, republished on `notify.<subject>` to wake idle workers.
+pub fn republish() -> stream::Republish {
+    stream::Republish {
+        source: format!("{JOBS_PREFIX}.>"),
+        destination: format!("{NOTIFY_PREFIX}.{JOBS_PREFIX}.>"),
+        headers_only: true,
     }
 }
 
@@ -168,6 +212,17 @@ pub fn consumer_config(model: &str, ack_wait: Duration) -> consumer::pull::Confi
     }
 }
 
+/// One instance's own queue for `model`. Removed by the server once unused for
+/// [`limits::PIN_INACTIVE`].
+pub fn pin_consumer_config(model: &str, pin: &str, ack_wait: Duration) -> consumer::pull::Config {
+    consumer::pull::Config {
+        durable_name: Some(pin_consumer_name(model, pin)),
+        filter_subject: pin_subject(model, pin),
+        inactive_threshold: limits::PIN_INACTIVE,
+        ..consumer_config(model, ack_wait)
+    }
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -177,6 +232,8 @@ pub fn now_ms() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub id: String,
+    /// The public model name asked for (empty from gateways older than 0.2).
+    pub model: String,
     pub path: String,
     pub reply_to: String,
     pub deadline_ms: u64,
@@ -193,6 +250,9 @@ impl Job {
         h.insert(header::JOB_ID, self.id.as_str());
         h.insert(header::REPLY_TO, self.reply_to.as_str());
         h.insert(header::PATH, self.path.as_str());
+        if !self.model.is_empty() {
+            h.insert(header::MODEL, self.model.as_str());
+        }
         h.insert(header::DEADLINE, self.deadline_ms.to_string().as_str());
         h.insert(header::CONTENT_TYPE, self.content_type.as_str());
         if !self.key_id.is_empty() {
@@ -212,6 +272,7 @@ impl Job {
         }
         Ok(Job {
             id: required(h, header::JOB_ID)?,
+            model: optional(h, header::MODEL).unwrap_or_default(),
             reply_to: required(h, header::REPLY_TO)?,
             deadline_ms: deadline.parse().map_err(|_| ProtoError::InvalidHeader(header::DEADLINE, deadline))?,
             path,
@@ -281,7 +342,7 @@ impl Reply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// The engine accepted the request and is streaming: what the HTTP response starts with.
-    Start { status: u16, content_type: String, worker: String },
+    Start { status: u16, content_type: String },
     /// Bytes of the body, passed through as the engine sent them.
     Data(Bytes),
     /// Nothing to send for a while; the worker is still there.
@@ -291,15 +352,15 @@ pub enum Frame {
 }
 
 impl Frame {
-    /// Headers and payload for publishing this frame as number `seq`.
-    pub fn encode(&self, seq: u64) -> (HeaderMap, Bytes) {
+    /// Headers and payload for publishing this frame as number `seq` from `worker`.
+    pub fn encode(&self, worker: &str, seq: u64) -> (HeaderMap, Bytes) {
         let mut h = HeaderMap::new();
         h.insert(header::SEQ, seq.to_string().as_str());
+        h.insert(header::WORKER, worker);
         let (kind, body) = match self {
-            Frame::Start { status, content_type, worker } => {
+            Frame::Start { status, content_type } => {
                 h.insert(header::STATUS, status.to_string().as_str());
                 h.insert(header::CONTENT_TYPE, content_type.as_str());
-                h.insert(header::WORKER, worker.as_str());
                 ("start", Bytes::new())
             }
             Frame::Data(b) => ("data", b.clone()),
@@ -317,8 +378,24 @@ impl Frame {
 /// Whatever arrives on a reply subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyMsg {
+    /// A worker took the job (sent before it runs). Ends the wait on a pinned job.
+    Accepted {
+        worker: String,
+    },
     Whole(Reply),
-    Frame(u64, Frame),
+    Frame {
+        worker: String,
+        seq: u64,
+        frame: Frame,
+    },
+}
+
+/// Headers of the message a worker sends when it takes a job.
+pub fn accepted_headers(worker: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(header::FRAME, "accepted");
+    h.insert(header::WORKER, worker);
+    h
 }
 
 impl ReplyMsg {
@@ -328,6 +405,10 @@ impl ReplyMsg {
         let Some(kind) = optional(h, header::FRAME) else {
             return Reply::decode(headers, body).map(ReplyMsg::Whole);
         };
+        let worker = optional(h, header::WORKER).unwrap_or_default();
+        if kind == "accepted" {
+            return Ok(ReplyMsg::Accepted { worker });
+        }
         let seq = required(h, header::SEQ)?;
         let seq = seq.parse().map_err(|_| ProtoError::InvalidHeader(header::SEQ, seq))?;
         let frame = match kind.as_str() {
@@ -336,7 +417,6 @@ impl ReplyMsg {
                 Frame::Start {
                     status: status.parse().map_err(|_| ProtoError::InvalidHeader(header::STATUS, status))?,
                     content_type: optional(h, header::CONTENT_TYPE).unwrap_or_else(|| "text/event-stream".into()),
-                    worker: optional(h, header::WORKER).unwrap_or_default(),
                 }
             }
             "data" => Frame::Data(body),
@@ -347,12 +427,20 @@ impl ReplyMsg {
             },
             _ => return Err(ProtoError::InvalidHeader(header::FRAME, kind)),
         };
-        Ok(ReplyMsg::Frame(seq, frame))
+        Ok(ReplyMsg::Frame { worker, seq, frame })
     }
 
     /// `true` for the last message a job sends.
     pub fn is_last(&self) -> bool {
-        matches!(self, ReplyMsg::Whole(_) | ReplyMsg::Frame(_, Frame::End { .. }))
+        matches!(self, ReplyMsg::Whole(_) | ReplyMsg::Frame { frame: Frame::End { .. }, .. })
+    }
+
+    /// The worker that sent it.
+    pub fn worker(&self) -> &str {
+        match self {
+            ReplyMsg::Accepted { worker } | ReplyMsg::Frame { worker, .. } => worker,
+            ReplyMsg::Whole(r) => &r.worker,
+        }
     }
 }
 
@@ -404,6 +492,7 @@ mod tests {
     fn job_round_trip() {
         let job = Job {
             id: "01JF0000000000000000000000".into(),
+            model: "qwen3.5".into(),
             path: "/v1/chat/completions".into(),
             reply_to: reply_subject("gw-a", "01JF0000000000000000000000"),
             deadline_ms: 1_800_000_000_000,
@@ -421,6 +510,7 @@ mod tests {
         assert_eq!(Job::decode(None, Bytes::new()), Err(ProtoError::MissingHeader(header::DEADLINE)));
         let mut h = Job {
             id: "x".into(),
+            model: String::new(),
             path: "v1/x".into(),
             reply_to: "r".into(),
             deadline_ms: 1,
@@ -450,23 +540,42 @@ mod tests {
     #[test]
     fn frames_round_trip() {
         let frames = [
-            Frame::Start { status: 200, content_type: "text/event-stream".into(), worker: "w/m/0".into() },
+            Frame::Start { status: 200, content_type: "text/event-stream".into() },
             Frame::Data(Bytes::from_static(b"data: {}\n\n")),
             Frame::Ping,
             Frame::End { error: None, engine_ms: 12 },
             Frame::End { error: Some("engine went quiet".into()), engine_ms: 3 },
         ];
         for (seq, f) in frames.into_iter().enumerate() {
-            let (h, body) = f.encode(seq as u64);
+            let (h, body) = f.encode("w/m/0", seq as u64);
             let back = ReplyMsg::decode(Some(&h), body).unwrap();
             assert_eq!(back.is_last(), matches!(f, Frame::End { .. }));
-            assert_eq!(back, ReplyMsg::Frame(seq as u64, f));
+            assert_eq!(back.worker(), "w/m/0");
+            assert_eq!(back, ReplyMsg::Frame { worker: "w/m/0".into(), seq: seq as u64, frame: f });
         }
+        let acc = ReplyMsg::decode(Some(&accepted_headers("w/m/1")), Bytes::new()).unwrap();
+        assert_eq!(acc, ReplyMsg::Accepted { worker: "w/m/1".into() });
+        assert!(!acc.is_last());
         let r = Reply::error(400, "w", "bad", "no");
         let back = ReplyMsg::decode(Some(&r.headers()), r.body.clone()).unwrap();
         assert!(back.is_last());
         assert_eq!(back, ReplyMsg::Whole(r));
         assert_eq!(cancel_subject("01J"), "cancel.01J");
+    }
+
+    #[test]
+    fn pins() {
+        let pin = pin_token("host-a/qwen3.5/0");
+        assert_eq!(pin.len(), 16);
+        assert_eq!(pin, pin_token("host-a/qwen3.5/0"));
+        assert_ne!(pin, pin_token("host-a/qwen3.5/1"));
+        assert_eq!(pin_subject("qwen3.5", &pin), format!("jobs.qwen3~5.{pin}"));
+        assert_eq!(pin_consumer_name("qwen3.5", &pin), format!("p-qwen3~5-{pin}"));
+        assert_eq!(notify_subject(&pin_subject("m", "p")), "notify.jobs.m.p");
+        let c = pin_consumer_config("m", "p", limits::ACK_WAIT);
+        assert_eq!(c.filter_subject, "jobs.m.p");
+        assert_eq!(c.inactive_threshold, limits::PIN_INACTIVE);
+        assert_eq!(c.max_deliver, limits::MAX_DELIVER);
     }
 
     #[test]

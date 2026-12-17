@@ -1,12 +1,15 @@
-//! The pull loop: one per engine instance. It takes jobs from its model's
-//! shared consumer only while the engine is healthy and it has free slots,
-//! runs each on its own task, and turns the outcome into a reply plus an ack,
-//! or a delayed redelivery.
+//! The pull loop: one per engine instance. Each instance serves one or more public
+//! model names (a base model and its LoRA adapters), and for each it pulls from two
+//! queues: its own (requests pinned to it for session affinity) and the model's shared
+//! one. It takes jobs only while the engine is healthy and it has free slots, pinned
+//! ones first, runs each on its own task, and turns the outcome into a reply plus an
+//! ack, or a delayed redelivery. An idle instance sleeps until the stream announces a
+//! job on one of its subjects.
 
 use crate::executor::{Body, ExecError, Executor};
-use async_nats::jetstream::{self, AckKind, consumer::PullConsumer};
+use async_nats::jetstream::{self, AckKind, consumer::PullConsumer, stream::Stream};
 use clusfer_proto::{self as proto, Frame, Job, Reply, limits};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -17,13 +20,13 @@ pub const FAILURE_PAUSE: Duration = Duration::from_millis(limits::RETRY_DELAY.as
 use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-/// One engine instance's place in the queue.
+/// One engine instance's place in the queues.
 pub struct Instance {
-    /// Public model name: the queue it pulls from.
-    pub model: String,
-    /// Unique instance name, sent back on replies (`host/model/0`).
+    /// Public model names it serves: the base model, then any LoRA adapters.
+    pub models: Vec<String>,
+    /// Unique instance name, sent back on replies (`host/model/0`); its pin is derived from it.
     pub worker: String,
-    /// Jobs in flight at once.
+    /// Jobs in flight at once, across all its model names.
     pub slots: usize,
     pub executor: Arc<dyn Executor>,
     /// `true` while the engine passes its health check.
@@ -35,8 +38,8 @@ pub struct Instance {
 pub struct PullOptions {
     /// Replicas for the `JOBS` stream, if this worker is the first to create it.
     pub stream_replicas: usize,
-    /// How long a fetch waits for jobs before asking again.
-    pub fetch_wait: Duration,
+    /// How often an idle instance checks its queues without a notification.
+    pub idle_sweep: Duration,
     /// How long shutdown waits for jobs in hand.
     pub drain_timeout: Duration,
     /// Ack wait of the model's consumer, if this worker creates it.
@@ -47,7 +50,7 @@ impl Default for PullOptions {
     fn default() -> Self {
         PullOptions {
             stream_replicas: 1,
-            fetch_wait: Duration::from_secs(5),
+            idle_sweep: limits::IDLE_SWEEP,
             drain_timeout: Duration::from_secs(300),
             ack_wait: limits::ACK_WAIT,
         }
@@ -71,11 +74,54 @@ pub async fn consumer(
     replicas: usize,
     ack_wait: Duration,
 ) -> Result<PullConsumer, PullError> {
-    let stream = js.get_or_create_stream(proto::stream_config(replicas)).await.map_err(js_err)?;
+    let stream = proto::queue::ensure_stream(js, replicas).await.map_err(PullError::JetStream)?;
     stream
         .get_or_create_consumer(&proto::consumer_name(model), proto::consumer_config(model, ack_wait))
         .await
         .map_err(js_err)
+}
+
+/// One queue an instance pulls from.
+struct Queue {
+    config: jetstream::consumer::pull::Config,
+    consumer: PullConsumer,
+}
+
+impl Queue {
+    async fn bind(stream: &Stream, config: jetstream::consumer::pull::Config) -> Result<Queue, PullError> {
+        let name = config.durable_name.clone().unwrap_or_default();
+        let consumer = stream.get_or_create_consumer(&name, config.clone()).await.map_err(js_err)?;
+        Ok(Queue { config, consumer })
+    }
+
+    fn name(&self) -> &str {
+        self.config.durable_name.as_deref().unwrap_or("")
+    }
+
+    /// Take up to `max` waiting jobs without waiting for more.
+    async fn take(&mut self, stream: &Stream, max: usize, into: &mut Vec<jetstream::Message>) {
+        match self.consumer.fetch().max_messages(max).messages().await {
+            Ok(mut batch) => {
+                while let Some(m) = batch.next().await {
+                    match m {
+                        Ok(m) => into.push(m),
+                        Err(e) => {
+                            tracing::debug!(queue = self.name(), error = %e, "fetch ended");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                // A pinned consumer left unused for an hour (the engine was down) is removed
+                // by the server: make it again.
+                tracing::warn!(queue = self.name(), error = %e, "fetch failed; binding the queue again");
+                if let Ok(q) = Queue::bind(stream, self.config.clone()).await {
+                    *self = q;
+                }
+            }
+        }
+    }
 }
 
 /// Run `instance` until `shutdown` fires, then finish the jobs in hand.
@@ -86,18 +132,36 @@ pub async fn run(
     shutdown: CancellationToken,
 ) -> Result<(), PullError> {
     let js = jetstream::new(client.clone());
-    let mut consumer = consumer(&js, &instance.model, opts.stream_replicas, opts.ack_wait).await?;
+    let stream = proto::queue::ensure_stream(&js, opts.stream_replicas).await.map_err(PullError::JetStream)?;
+    let pin = proto::pin_token(&instance.worker);
+    let (mut pinned, mut shared, mut subjects) = (Vec::new(), Vec::new(), Vec::new());
+    for model in &instance.models {
+        shared.push(Queue::bind(&stream, proto::consumer_config(model, opts.ack_wait)).await?);
+        pinned.push(Queue::bind(&stream, proto::pin_consumer_config(model, &pin, opts.ack_wait)).await?);
+        subjects.push(proto::notify_subject(&proto::job_subject(model)));
+        subjects.push(proto::notify_subject(&proto::pin_subject(model, &pin)));
+    }
     // The consumer's own ack wait wins if another worker created it first.
-    let ack_wait = consumer.info().await.map(|i| i.config.ack_wait).unwrap_or(opts.ack_wait);
+    let ack_wait = match shared.first_mut() {
+        Some(q) => q.consumer.info().await.map(|i| i.config.ack_wait).unwrap_or(opts.ack_wait),
+        None => opts.ack_wait,
+    };
     let progress_every = limits::progress_every(ack_wait);
+    let mut subs = Vec::new();
+    for s in subjects {
+        subs.push(client.subscribe(s).await.map_err(js_err)?);
+    }
+    let mut notifications = futures::stream::select_all(subs);
+
     let slots = instance.slots.max(1);
     let sem = Arc::new(Semaphore::new(slots));
     // After a failure this instance stops taking jobs for a while, so the redelivery goes to
     // another worker if there is one (a failing engine would likely just fail it again).
     let paused_until = Arc::new(AtomicU64::new(0));
-    tracing::info!(model = %instance.model, worker = %instance.worker, slots, "pulling jobs");
+    let mut rotate = 0usize;
+    tracing::info!(models = ?instance.models, worker = %instance.worker, pin = %pin, slots, "pulling jobs");
 
-    'outer: while !shutdown.is_cancelled() {
+    while !shutdown.is_cancelled() {
         if !*instance.healthy.borrow_and_update() {
             tracing::info!(worker = %instance.worker, "engine not healthy; not pulling");
             tokio::select! {
@@ -114,7 +178,7 @@ pub async fn run(
             }
             continue;
         }
-        // Wait for one free slot, then ask for as many as are free.
+        // Wait for one free slot, then take as many jobs as are free.
         let first = tokio::select! {
             _ = shutdown.cancelled() => break,
             p = sem.clone().acquire_owned() => p.expect("semaphore open"),
@@ -122,39 +186,38 @@ pub async fn run(
         let free = 1 + sem.available_permits();
         drop(first);
 
-        let mut batch = match consumer.fetch().max_messages(free).expires(opts.fetch_wait).messages().await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(worker = %instance.worker, error = %e, "fetch failed; retrying");
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
+        // Notifications so far are for jobs this sweep sees.
+        while let Some(Some(_)) = notifications.next().now_or_never() {}
+        let mut jobs = Vec::new();
+        for q in pinned.iter_mut() {
+            if jobs.len() < free {
+                q.take(&stream, free - jobs.len(), &mut jobs).await;
+            }
+        }
+        // Shared queues in turn, so one busy model name does not starve another.
+        rotate = rotate.wrapping_add(1);
+        let n = shared.len();
+        for i in 0..n {
+            if jobs.len() >= free {
+                break;
+            }
+            shared[(rotate + i) % n].take(&stream, free - jobs.len(), &mut jobs).await;
+        }
+
+        if jobs.is_empty() {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                n = notifications.next() => if n.is_none() { tokio::time::sleep(opts.idle_sweep).await },
+                _ = tokio::time::sleep(opts.idle_sweep) => {}
+            }
+            continue;
+        }
+        for msg in jobs {
+            if shutdown.is_cancelled() {
+                // Hand back what was taken but not started.
+                let _ = msg.ack_with(AckKind::Nak(None)).await;
                 continue;
             }
-        };
-        loop {
-            let next = tokio::select! {
-                _ = shutdown.cancelled() => None,
-                n = batch.next() => n,
-            };
-            let Some(msg) = next else {
-                if shutdown.is_cancelled() {
-                    // Hand back anything already delivered to us in this batch.
-                    while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(50), batch.next()).await {
-                        let _ = m.ack_with(AckKind::Nak(None)).await;
-                    }
-                    break 'outer;
-                }
-                break;
-            };
-            let msg = match msg {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::warn!(worker = %instance.worker, error = %e, "bad message from fetch");
-                    continue;
-                }
-            };
             let permit = sem.clone().acquire_owned().await.expect("semaphore open");
             let client = client.clone();
             let executor = instance.executor.clone();
@@ -204,16 +267,17 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Resolves when the job's cancel message arrives (never, if subscribing failed).
-async fn cancelled(sub: &mut Option<async_nats::Subscriber>) {
-    match sub {
-        Some(s) => {
-            if s.next().await.is_none() {
-                std::future::pending::<()>().await
+/// Resolves when the job's cancel message arrives for this worker: an empty one is for
+/// every worker, one naming a worker only for that one (never, if subscribing failed).
+async fn cancelled(sub: &mut Option<async_nats::Subscriber>, worker: &str) {
+    if let Some(s) = sub {
+        while let Some(m) = s.next().await {
+            if m.payload.is_empty() || m.payload.as_ref() == worker.as_bytes() {
+                return;
             }
         }
-        None => std::future::pending::<()>().await,
     }
+    std::future::pending::<()>().await
 }
 
 /// Run one delivered job to its outcome.
@@ -233,6 +297,9 @@ pub async fn handle(
             return Outcome::Dropped;
         }
     };
+    // Tell the gateway it is taken: a pinned job then stays here rather than moving on.
+    let _ =
+        client.publish_with_headers(job.reply_to.clone(), proto::accepted_headers(worker), Default::default()).await;
     if job.remaining().is_none() {
         tracing::info!(job = %job.id, "deadline passed before it ran; not running it");
         return finish(client, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed in the queue")).await;
@@ -256,7 +323,7 @@ pub async fn handle(
     });
     let result = tokio::select! {
         r = executor.run(&job) => r,
-        _ = cancelled(&mut cancel) => return cancel_job(&msg, &job).await,
+        _ = cancelled(&mut cancel, worker) => return cancel_job(&msg, &job).await,
     };
 
     let last_try = delivered >= limits::MAX_DELIVER;
@@ -332,11 +399,11 @@ async fn stream_out(
 ) -> Outcome {
     let mut seq = 0u64;
     let send = |frame: Frame, seq: &mut u64| {
-        let (h, body) = frame.encode(*seq);
+        let (h, body) = frame.encode(worker, *seq);
         *seq += 1;
         client.publish_with_headers(job.reply_to.clone(), h, body)
     };
-    if let Err(e) = send(Frame::Start { status, content_type, worker: worker.to_string() }, &mut seq).await {
+    if let Err(e) = send(Frame::Start { status, content_type }, &mut seq).await {
         tracing::warn!(job = %job.id, error = %e, "could not start the reply; leaving the job for redelivery");
         return Outcome::Retried;
     }
@@ -359,7 +426,7 @@ async fn stream_out(
             _ = ping.tick() => {
                 let _ = send(Frame::Ping, &mut seq).await;
             }
-            _ = cancelled(&mut cancel) => {
+            _ = cancelled(&mut cancel, worker) => {
                 drop(chunks);
                 return cancel_job(msg, job).await;
             }

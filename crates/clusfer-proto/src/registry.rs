@@ -70,6 +70,11 @@ pub fn model_tag(model: &str) -> String {
     format!("model:{model}")
 }
 
+/// FNV-1a: a hash stable across versions and platforms.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
 /// A service id for instance `n` of `model`: Lictor ids allow letters, digits, `_` and `-`,
 /// so other characters become `_` and a short hash keeps distinct names distinct.
 pub fn service_id(model: &str, n: usize) -> String {
@@ -78,8 +83,7 @@ pub fn service_id(model: &str, n: usize) -> String {
     let clean = clean.trim_start_matches('-');
     let mut id = format!("{}-{n}", &clean[..clean.len().min(100)]);
     if clean != model {
-        // FNV-1a: stable across versions and platforms.
-        let hash = model.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        let hash = fnv1a(model.as_bytes());
         id = format!("{}-{n}-{:08x}", &clean[..clean.len().min(100)], hash as u32);
     }
     id
