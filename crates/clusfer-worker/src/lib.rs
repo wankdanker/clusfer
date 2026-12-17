@@ -4,6 +4,7 @@ pub mod announce;
 pub mod caps;
 pub mod engine;
 pub mod executor;
+pub mod fit;
 pub mod health;
 pub mod hw;
 pub mod install;

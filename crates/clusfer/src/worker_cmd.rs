@@ -65,6 +65,9 @@ pub async fn run(v: &Values) -> Result<(), String> {
     let hw = hw::detect(force);
     tracing::info!(hardware = %hw.summary(), "detected");
     let plans = engine::plan(&specs, &hw)?;
+    if v.str("CLUSFER_FIT_CHECK") != "off" {
+        clusfer_worker::fit::check(&specs, &plans, &hw).await?;
+    }
 
     let data_dir = data_dir(v);
     let settings = Settings {

@@ -31,6 +31,7 @@ pub fn build() -> Cli {
     w.opt("CLUSFER_ACCEL", "accel", "", "auto", "Accelerator to use: auto detects NVIDIA, AMD and Apple GPUs; cpu ignores GPUs").rule("choice:auto,cuda,rocm,metal,cpu").group("Engines");
     w.opt("CLUSFER_LLAMA_SERVER", "llama-server", "", "optional", "llama-server to run (default: from PATH, else installs llama.cpp)").rule("path").group("Engines");
     w.opt("CLUSFER_VLLM", "vllm", "", "optional", "vllm to run (default: from PATH, else installs vLLM; NVIDIA on Linux)").rule("path").group("Engines");
+    w.opt("CLUSFER_FIT_CHECK", "fit-check", "", "on", "Check that each model's weights fit its GPUs (or memory) before starting").rule("choice:on,off").group("Engines");
     w.opt("CLUSFER_INSTALL_ONLY", "install-only", "", "flag", "Install the engines the models need, then exit (to bake images and volumes)").group("Engines");
 
     // -- gateway ---------------------------------------------------------------

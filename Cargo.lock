@@ -294,6 +294,7 @@ dependencies = [
  "lictor-types",
  "reqwest",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "tar",

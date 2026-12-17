@@ -106,6 +106,7 @@ over the file.
 | `HF_TOKEN` | worker | Passed to engines, for gated models |
 | `CLUSFER_ACCEL` | worker | `auto` (default), `cuda`, `rocm`, `metal` or `cpu` (ignore GPUs) |
 | `CLUSFER_LLAMA_SERVER`, `CLUSFER_VLLM` | worker | Engine programs to run instead of finding or installing them |
+| `CLUSFER_FIT_CHECK` | worker | `on` (default) or `off`: check each model's weights fit before starting |
 | `CLUSFER_INSTALL_ONLY` | worker | Install the engines, then exit (bakes images and volumes) |
 | `CLUSFER_LISTEN` | gateway | Listen address (default `0.0.0.0:8080`) |
 | `CLUSFER_API_KEY` | gateway | Accept one key |
@@ -155,6 +156,13 @@ a Hugging Face repo or a directory (`--enable-lora`; add `args="--max-lora-rank 
 higher-rank adapters). llama.cpp takes a GGUF adapter as a file, a URL, or `org/repo/file.gguf` on
 Hugging Face, downloaded once into `<data-dir>/lora`; the worker tells llama.cpp on every request
 which adapter to apply (none for the model's own name).
+
+Before starting anything the worker checks that each instance's weights fit what it is given:
+the size of the chosen quant's `.gguf` files or the `.safetensors` files, from the Hugging Face
+listing (or a local file), against `tp × mem × GPU memory` for vLLM, the GPUs' memory for
+llama.cpp, or the machine's memory on CPU and Apple. Too big for its GPUs is a startup error;
+on CPU it is a warning (llama.cpp pages from disk), as is leaving under a tenth for the context.
+Offline, or for URLs, the check is skipped.
 
 The worker restarts an engine that exits (backoff up to a minute) and pulls only while its health
 check passes. On shutdown it stops pulling, finishes the requests in hand, then stops its engines.
@@ -308,8 +316,8 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
 ## Roadmap
 
 1. ~~Engines~~ (done): llama.cpp and vLLM installed and supervised by the worker, hardware
-   detection, several instances and models per machine. Still to do: check that weights fit
-   before starting, a first vLLM run on an NVIDIA GPU, ROCm vLLM.
+   detection, several instances and models per machine, and a check that the weights fit.
+   Still to do: a first vLLM run on an NVIDIA GPU, ROCm vLLM.
 2. ~~Lictor registration~~ (done): instances registered with hardware, slots, health and probed
    capabilities; `/v1/models` and `clusfer status` from the registry.
 3. Deploy kit: plain Kubernetes manifests (Kustomize, for Flux) for NATS and the gateway, a worker
