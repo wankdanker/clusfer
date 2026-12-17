@@ -30,6 +30,7 @@ pub fn build() -> Cli {
     w.opt("CLUSFER_REGION", "region", "", "dc1", "Where this worker runs, shown in the registry and status (e.g. gcp-us-east1, runpod, home)").group("Worker");
     w.opt("CLUSFER_ACCEL", "accel", "", "auto", "Accelerator to use: auto detects NVIDIA, AMD and Apple GPUs; cpu ignores GPUs").rule("choice:auto,cuda,rocm,metal,cpu").group("Engines");
     w.opt("CLUSFER_LLAMA_SERVER", "llama-server", "", "optional", "llama-server to run (default: from PATH, else installs llama.cpp)").rule("path").group("Engines");
+    w.opt("CLUSFER_WHISPER_SERVER", "whisper-server", "", "optional", "whisper-server to run for engine=whispercpp (default: from PATH)").rule("path").group("Engines");
     w.opt("CLUSFER_VLLM", "vllm", "", "optional", "vllm to run (default: from PATH, else installs vLLM; NVIDIA on Linux)").rule("path").group("Engines");
     w.opt("CLUSFER_FIT_CHECK", "fit-check", "", "on", "Check that each model's weights fit its GPUs (or memory) before starting").rule("choice:on,off").group("Engines");
     w.opt("CLUSFER_METRICS_LISTEN", "metrics-listen", "", "optional", "Serve Prometheus metrics on this address, e.g. 127.0.0.1:9464 (default: off; the worker listens on nothing)").group("Metrics");

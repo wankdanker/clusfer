@@ -34,6 +34,41 @@ fn probe_body(endpoint: &str, model: &str) -> Value {
     }
 }
 
+/// A multipart form with `model` and half a second of 16 kHz silence as `file` (a WAV).
+pub fn audio_form(model: &str) -> (String, Vec<u8>) {
+    let samples = 8000u32;
+    let data_len = samples * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16000u32.to_le_bytes()); // sample rate
+    wav.extend_from_slice(&32000u32.to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.resize(44 + data_len as usize, 0);
+    let boundary = "clusfer-probe-7d1f3a";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"probe.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
 /// Ask the engine at `base` (serving `model`) what it can do.
 pub async fn discover(base: &str, model: &str) -> Capabilities {
     let base = base.trim_end_matches('/');
@@ -58,12 +93,16 @@ pub async fn discover(base: &str, model: &str) -> Capabilities {
         read_props(p, &mut caps);
     }
     for (name, path) in ENDPOINTS {
-        let ok = client
-            .post(format!("{base}{path}"))
-            .json(&probe_body(name, model))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
+        let req = client.post(format!("{base}{path}"));
+        let req = match *name {
+            // Speech to text takes a multipart upload: half a second of silence.
+            "transcriptions" | "translations" => {
+                let (content_type, body) = audio_form(model);
+                req.header("content-type", content_type).body(body)
+            }
+            _ => req.json(&probe_body(name, model)),
+        };
+        let ok = req.send().await.is_ok_and(|r| r.status().is_success());
         if ok {
             caps.endpoints.insert(name.to_string());
         }

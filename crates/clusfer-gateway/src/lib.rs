@@ -286,6 +286,8 @@ impl Gateway {
             .route("/v1/responses", post(completion))
             .route("/v1/rerank", post(completion))
             .route("/v1/systemone", post(completion))
+            .route("/v1/audio/transcriptions", post(completion))
+            .route("/v1/audio/translations", post(completion))
             .route("/healthz", get(|| async { "ok" }))
             .layer(DefaultBodyLimit::max(limit))
             .with_state(self.clone())
@@ -591,14 +593,40 @@ fn stream_response(status: u16, content_type: &str, state: Streaming) -> Respons
     resp
 }
 
+/// The `model` field of a multipart form.
+async fn form_model(content_type: &str, body: &Bytes) -> Result<String, String> {
+    let boundary = multer::parse_boundary(content_type).map_err(|e| format!("bad multipart body: {e}"))?;
+    let chunk = body.clone();
+    let mut form =
+        multer::Multipart::new(futures::stream::once(async move { Ok::<_, std::io::Error>(chunk) }), boundary);
+    while let Some(field) = form.next_field().await.map_err(|e| format!("bad multipart body: {e}"))? {
+        if field.name() == Some("model") {
+            return field.text().await.map(|t| t.trim().to_string()).map_err(|e| format!("bad multipart body: {e}"));
+        }
+    }
+    Err("the form names no model".into())
+}
+
 async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let started = Instant::now();
     let Some(key_id) = gw.cfg.auth.check(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
     };
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("body is not JSON: {e}")),
+    // A JSON body, or a multipart form (audio uploads) whose `model` field is all the gateway
+    // reads; either way the body goes to the engine as it came.
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let value: serde_json::Value = if content_type.starts_with("multipart/form-data") {
+        match form_model(content_type, &body).await {
+            Ok(model) => serde_json::json!({ "model": model }),
+            Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
+        }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return error(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("body is not JSON: {e}"));
+            }
+        }
     };
     let Some(model) = value["model"].as_str().map(str::to_string) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request_error", "the body names no model");

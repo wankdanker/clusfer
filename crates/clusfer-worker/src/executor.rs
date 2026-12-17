@@ -66,6 +66,8 @@ pub trait Executor: Send + Sync + 'static {
     fn run<'a>(&'a self, job: &'a Job) -> BoxFuture<'a, Result<Response, ExecError>>;
 }
 
+const TRANSLATIONS: &str = "/v1/audio/translations";
+
 /// Forwards a job's body to an OpenAI-compatible server on localhost.
 pub struct HttpEngine {
     base: String,
@@ -73,6 +75,8 @@ pub struct HttpEngine {
     /// Fields added to the body of a request for these model names (llama.cpp's per-request
     /// LoRA selection).
     adapters: HashMap<String, serde_json::Value>,
+    /// whisper.cpp serves one path: translations go there with `translate=true` in the form.
+    translate_at: Option<String>,
 }
 
 impl HttpEngine {
@@ -83,13 +87,40 @@ impl HttpEngine {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("HTTP client");
-        HttpEngine { base: base.into().trim_end_matches('/').to_string(), client, adapters: HashMap::new() }
+        HttpEngine {
+            base: base.into().trim_end_matches('/').to_string(),
+            client,
+            adapters: HashMap::new(),
+            translate_at: None,
+        }
     }
 
     /// Add `fields` (a JSON object) to the body of every request for the model name it is keyed by.
     pub fn with_adapters(mut self, adapters: HashMap<String, serde_json::Value>) -> Self {
         self.adapters = adapters;
         self
+    }
+
+    /// Send `/v1/audio/translations` jobs to `path` with a `translate=true` form field
+    /// (for servers, like whisper.cpp's, that translate on a flag instead of a path).
+    pub fn with_translate_at(mut self, path: impl Into<String>) -> Self {
+        self.translate_at = Some(path.into());
+        self
+    }
+
+    /// Where to send a job, and its body.
+    fn request(&self, job: &Job) -> (String, Bytes) {
+        if let Some(path) = &self.translate_at
+            && job.path == TRANSLATIONS
+            && let Ok(boundary) = multer::parse_boundary(&job.content_type)
+        {
+            let mut body =
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"translate\"\r\n\r\ntrue\r\n")
+                    .into_bytes();
+            body.extend_from_slice(&job.body);
+            return (path.clone(), Bytes::from(body));
+        }
+        (job.path.clone(), self.body(job))
     }
 
     /// The body to send: the job's, with its model's adapter fields added.
@@ -125,11 +156,9 @@ impl Executor for HttpEngine {
         Box::pin(async move {
             let timeout = job.remaining().ok_or(ExecError::Deadline)?;
             let started = Instant::now();
-            let req = self
-                .client
-                .post(format!("{}{}", self.base, job.path))
-                .header("content-type", &job.content_type)
-                .body(self.body(job));
+            let (path, body) = self.request(job);
+            let req =
+                self.client.post(format!("{}{path}", self.base)).header("content-type", &job.content_type).body(body);
             // The deadline covers waiting for the engine to answer. A whole body must also
             // arrive by then; a stream, once started, runs as long as the engine keeps sending.
             let resp = match tokio::time::timeout(timeout, req.send()).await {
@@ -195,5 +224,25 @@ mod tests {
         assert_eq!(body(&job("", r#"{"model":"sql"}"#))["lora"][0]["scale"], 1.0);
         let other = job("other", r#"{"model":"other"}"#);
         assert_eq!(e.body(&other), other.body, "a name without fields passes untouched");
+    }
+
+    #[test]
+    fn translations_become_a_form_flag_where_the_server_wants_one() {
+        let form = "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt\r\n--b--\r\n";
+        let mut j = job("stt", form);
+        j.content_type = "multipart/form-data; boundary=b".into();
+        j.path = TRANSLATIONS.into();
+        let plain = HttpEngine::new("http://x");
+        assert_eq!(plain.request(&j), (TRANSLATIONS.to_string(), j.body.clone()));
+        let e = HttpEngine::new("http://x").with_translate_at("/v1/audio/transcriptions");
+        let (path, body) = e.request(&j);
+        assert_eq!(path, "/v1/audio/transcriptions");
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.starts_with("--b\r\nContent-Disposition: form-data; name=\"translate\"\r\n\r\ntrue\r\n--b\r\n"),
+            "{body}"
+        );
+        j.path = "/v1/audio/transcriptions".into();
+        assert_eq!(e.request(&j).1, j.body, "transcriptions pass untouched");
     }
 }

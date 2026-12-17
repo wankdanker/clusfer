@@ -143,11 +143,19 @@ async fn stub(mode: Mode, name: &'static str) -> Stub {
             "answers": {"q": {"type": "noul", "noul": 0.9}}}))
         .into_response()
     }
+    // A speech-to-text server: says what upload arrived, unchanged.
+    async fn transcribe(headers: axum::http::HeaderMap, body: axum::body::Bytes) -> axum::response::Response {
+        let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        axum::Json(json!({"text": format!("{} bytes", body.len()), "content_type": ct,
+            "has_audio": body.windows(4).any(|w| w == b"RIFF")}))
+        .into_response()
+    }
     let hits = Arc::new(AtomicUsize::new(0));
     let hung_up = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/systemone", post(systemone))
+        .route("/v1/audio/transcriptions", post(transcribe))
         .route("/health", get(|| async { "ok" }))
         .with_state(S { mode, name, hits: hits.clone(), hung_up: hung_up.clone() });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -240,7 +248,11 @@ async fn register(nats_url: &str, model: &str, name: &str, slots: usize, health_
         slots,
         context_length: Some(4096),
         // "jev" stands for a decision model: System One only, no text generation.
-        endpoints: Some([if model == "jev" { "systemone" } else { "chat" }.to_string()].into()),
+        endpoints: Some(match model {
+            "jev" => ["systemone".to_string()].into(),
+            "stt" => ["transcriptions".to_string(), "translations".to_string()].into(),
+            _ => ["chat".to_string()].into(),
+        }),
         features: Some(Default::default()),
         base_url: "http://127.0.0.1:9".into(),
         health_url,
@@ -1031,4 +1043,39 @@ async fn the_cluster_recovers_when_nats_restarts() {
     for _ in 0..3 {
         assert_eq!(chat(&gw, "tiny", Some(KEY)).await.0, 200);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_uploads_reach_the_engine_unchanged() {
+    setup();
+    let Some(server) = nats() else { return };
+    let engine = stub(Mode::Ok, "a").await;
+    let _w = worker(&server.url(), "stt", "host-a/stt/0", &engine, 1, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "stt").await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "stt").await;
+    let (ct, body) = clusfer_worker::caps::audio_form("stt");
+    let client = reqwest::Client::new();
+    let post = |path: &str, ct: &str, body: Vec<u8>| {
+        client.post(format!("{}{path}", gw.url)).bearer_auth(KEY).header("content-type", ct).body(body).send()
+    };
+
+    let r = post("/v1/audio/transcriptions", &ct, body.clone()).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["text"], format!("{} bytes", body.len()), "{v}");
+    assert_eq!(v["content_type"], ct.as_str());
+    assert_eq!(v["has_audio"], true);
+
+    // A form without a model, a broken form, and a chat request for a speech model.
+    let at = body.windows(12).position(|w| w == b"name=\"model\"").unwrap();
+    let mut no_model = body.clone();
+    no_model[at + 6..at + 11].copy_from_slice(b"other");
+    let r = post("/v1/audio/transcriptions", &ct, no_model).await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("no model"));
+    let r = post("/v1/audio/transcriptions", "multipart/form-data", body.clone()).await.unwrap();
+    assert_eq!(r.status(), 400, "no boundary");
+    let (status, _, _) = chat(&gw, "stt", Some(KEY)).await;
+    assert!((400..500).contains(&status), "chat on a speech model: {status}");
 }

@@ -185,6 +185,13 @@ pub fn command(
         ]
         .map(String::from),
     );
+    // llama-server serves embeddings and reranking only when told to, and then nothing else.
+    let endpoints = spec.endpoints()?.unwrap_or_default();
+    if endpoints.contains("rerank") {
+        args.push("--reranking".into());
+    } else if endpoints.contains("embeddings") {
+        args.push("--embeddings".into());
+    }
     if !loras.is_empty() {
         // Every request says which to apply (see engine::start); not applying them at load
         // is only a default some builds ignore.
@@ -250,6 +257,7 @@ mod tests {
             hf_home: "/data/hf".into(),
             llama_server: None,
             vllm: None,
+            whisper_server: None,
             worker_name: "w".into(),
         }
     }
@@ -291,6 +299,15 @@ mod tests {
         assert!(c.env.contains(&("LLAMA_CACHE".into(), "/data/hf/hub".into())));
         assert!(!c.env.iter().any(|(k, _)| k.contains("VISIBLE")));
         assert_eq!(c.label, "tiny/0");
+        assert!(!line.contains("--embeddings") && !line.contains("--reranking"));
+        for (eps, flag) in
+            [("embeddings", "--embeddings"), ("rerank", "--reranking"), ("embeddings+rerank", "--reranking")]
+        {
+            let spec = parse(&format!("e=org/bge-GGUF:Q8_0,endpoints={eps}")).unwrap();
+            let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
+            let line = command(&spec, p, &hw, Path::new("/l"), 9000, &settings(), &[]).unwrap().display();
+            assert!(line.contains(&format!("--metrics {flag}")), "{eps}: {line}");
+        }
     }
 
     #[test]

@@ -11,8 +11,21 @@
 use std::collections::BTreeMap;
 
 /// Keys a spec may carry.
-pub const KEYS: &[&str] =
-    &["engine", "url", "health", "slots", "gpus", "tp", "replicas", "mem", "max-len", "args", "lora", "endpoints"];
+pub const KEYS: &[&str] = &[
+    "engine",
+    "url",
+    "health",
+    "slots",
+    "gpus",
+    "tp",
+    "replicas",
+    "mem",
+    "max-len",
+    "args",
+    "lora",
+    "endpoints",
+    "threads",
+];
 
 /// A LoRA adapter served on top of a model, under its own public name.
 #[derive(Debug, Clone, PartialEq, Eq)]

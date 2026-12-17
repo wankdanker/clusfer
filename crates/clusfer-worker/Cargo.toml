@@ -30,6 +30,7 @@ flate2.workspace = true
 tar.workspace = true
 zip.workspace = true
 axum.workspace = true
+multer.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

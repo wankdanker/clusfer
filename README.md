@@ -20,6 +20,8 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
 >   hangs up.
 > - **Routing:** session affinity, bodies too large for a NATS message, LoRA adapters, and System
 >   One decision models.
+> - **More than chat:** embeddings, speech to text (whisper.cpp, in CI) and OCR with a vision
+>   model such as PaddleOCR-VL.
 > - **Workers:** they detect their hardware, check that the weights fit, install and supervise
 >   llama.cpp (CPU, Apple Metal, Vulkan on NVIDIA and AMD) and vLLM (NVIDIA), and register in
 >   Lictor, which `/v1/models` and `clusfer status` read.
@@ -159,6 +161,7 @@ environment (the CLYOPS rule).
 | `HF_TOKEN` | worker | Passed to engines, for gated models |
 | `CLUSFER_ACCEL` | worker | `auto` (default), `cuda`, `rocm`, `metal` or `cpu` (ignore GPUs) |
 | `CLUSFER_LLAMA_SERVER`, `CLUSFER_VLLM` | worker | Engine programs to run instead of finding or installing them |
+| `CLUSFER_WHISPER_SERVER` | worker | `whisper-server` for `engine=whispercpp` (default: from PATH) |
 | `CLUSFER_FIT_CHECK` | worker | `on` (default) or `off`: check each model's weights fit before starting |
 | `CLUSFER_INSTALL_ONLY` | worker | Install the engines, then exit (bakes images and volumes) |
 | `CLUSFER_LISTEN` | gateway | Listen address (default `0.0.0.0:8080`) |
@@ -175,13 +178,14 @@ environment (the CLYOPS rule).
 ### Model specs
 
 `--model name[=source][,key=value...]`. `name` is the public model name; `source` is a Hugging Face
-repo (`org/repo`, or `org/repo:quant` for GGUF), a local `.gguf` file, or a URL. Values containing
+repo (`org/repo`, or `org/repo:quant` for GGUF), a local `.gguf` file, or a URL; for whisper.cpp,
+a `ggml-*.bin` file, URL or `org/repo/ggml-*.bin` on Hugging Face. Values containing
 commas go in double quotes, except GPU lists: `gpus=0,1`.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `engine` | `llamacpp`, `vllm` or `external` | GGUF sources: `llamacpp`; others: `vllm` on NVIDIA |
-| `slots` | Requests in flight at once per instance | llama.cpp 4, vLLM 64 |
+| `engine` | `llamacpp`, `vllm`, `whispercpp` or `external` | GGUF sources: `llamacpp`; `ggml-*.bin`: `whispercpp`; others: `vllm` on NVIDIA |
+| `slots` | Requests in flight at once per instance | llama.cpp 4, vLLM 64, whisper.cpp 1 |
 | `gpus` | GPUs this model may use | all |
 | `tp` | GPUs per instance (vLLM tensor parallel) | vLLM 1; llama.cpp all of `gpus` |
 | `replicas` | Instances of this model | GPUs ÷ `tp` (1 on CPU) |
@@ -191,7 +195,8 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `url` | `external`: the engine's root URL | |
 | `health` | `external`: health URL, or `none` | `<url>/health` |
 | `lora` | A LoRA adapter served as its own model: `lora=name=source` (repeatable) | |
-| `endpoints` | What the model answers, joined by `+` (e.g. `endpoints=systemone`), for a server that rejects the probe requests | probed |
+| `endpoints` | What the model answers, joined by `+` (e.g. `endpoints=systemone`), for a server that rejects the probe requests. On llama.cpp, `embeddings` starts it with `--embeddings` and `rerank` with `--reranking` | probed |
+| `threads` | whisper.cpp: CPU threads per instance | the CPUs ÷ instances, at most 16 |
 
 Engines and how the worker gets them:
 
@@ -199,6 +204,7 @@ Engines and how the worker gets them:
 |---|---|---|
 | llama.cpp | CPU; Apple Metal; NVIDIA and AMD through Vulkan | `llama-server` on PATH, else the pinned release build (checksum-verified) |
 | vLLM | NVIDIA (AMD with your own ROCm build) | `vllm` on PATH, else a virtual environment made with a pinned uv (Linux) |
+| whisper.cpp | CPU (GPU with a CUDA or Vulkan build) | `whisper-server` on PATH or `--whisper-server`: whisper.cpp publishes no Linux builds, so build it (see below) |
 | external | Anything OpenAI-compatible you run (Ollama, SGLang, TGI) | Nothing to install |
 
 Examples: on 4 GPUs, `--model q=Qwen/Qwen3-8B` runs 4 instances and `--model q=Qwen/Qwen3-32B,tp=2`
@@ -230,8 +236,10 @@ quantizations only when they have been checked to answer alike.
 
 ## The API
 
-`POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/rerank`
-and `/v1/systemone` pass the body to the engine unchanged. `GET /metrics` is described under
+`POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/rerank`,
+`/v1/audio/transcriptions`, `/v1/audio/translations` and `/v1/systemone` pass the body to the
+engine unchanged (the audio routes take OpenAI's multipart uploads; the gateway reads only the
+`model` field). `GET /metrics` is described under
 [Metrics](#metrics).
 
 With `"stream": true` the engine's server-sent events reach the client as the engine sends them:
@@ -242,6 +250,47 @@ already has part of the answer, so a failure ends the stream with an error event
 worker died; it sends a ping every 10 s while the engine is quiet) ends it the same way. Token
 usage is counted from the stream's usage chunk (llama.cpp sends one; OpenAI-style engines when
 asked with `stream_options.include_usage`).
+
+### Embeddings, speech to text and OCR
+
+Each model is listed with the endpoints it answers (`capabilities.endpoints` in `/v1/models`),
+and a request to any other is refused at the gateway, so an embedding model never gets a chat.
+
+**Embeddings and reranking.** vLLM finds out from the model itself. llama.cpp serves them only
+when started for them, so say so: `--model embed=ggml-org/bge-small-en-v1.5-Q8_0-GGUF:Q8_0,endpoints=embeddings`
+(or `endpoints=rerank` for a reranker such as `gpustack/bge-reranker-v2-m3-GGUF:Q8_0`). Such an
+instance serves nothing else.
+
+**Speech to text.** `engine=whispercpp` runs whisper.cpp's `whisper-server`. Build it once (a few
+minutes; add `-DGGML_CUDA=ON` for NVIDIA), then give the worker a model:
+
+```bash
+git clone --depth 1 --branch v1.8.4 https://github.com/ggml-org/whisper.cpp && cd whisper.cpp
+cmake -B build -DBUILD_SHARED_LIBS=OFF && cmake --build build -j --target whisper-server
+clusfer worker --whisper-server build/bin/whisper-server --model stt=ggerganov/whisper.cpp/ggml-base.en.bin
+curl $GW/v1/audio/transcriptions -H 'Authorization: Bearer dev-key' -F model=stt -F file=@speech.wav
+```
+
+`response_format` (`json`, `text`, `srt`, `vtt`, `verbose_json`), `language` and `prompt` pass
+through, and `/v1/audio/translations` reaches the same server with `translate=true` (use a
+multilingual model such as `ggml-small.bin`; the `.en` ones only transcribe). Without `ffmpeg` on
+the worker's PATH it takes WAV only; with it, any format. One `whisper-server` transcribes one file
+at a time, so add `replicas=` for more at once (the CPUs are split between them). On a GPU, vLLM
+serves Whisper models too (`--model stt=openai/whisper-large-v3-turbo`), and any server with the
+same API (faster-whisper's, for one) joins as `engine=external,endpoints=transcriptions`.
+
+**OCR.** A vision model reads documents through `/v1/chat/completions` with an image. PaddleOCR-VL
+runs on llama.cpp, CPU included (about 4 s for a short receipt on 8 cores), or vLLM:
+
+```bash
+clusfer worker --model ocr=PaddlePaddle/PaddleOCR-VL-1.8-GGUF     # 1.8 GB with its vision projector
+curl $GW/v1/chat/completions -H 'Authorization: Bearer dev-key' -d '{"model": "ocr", "messages": [{"role": "user",
+  "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}, {"type": "text", "text": "OCR:"}]}]}'
+```
+
+It takes `OCR:`, `Table Recognition:`, `Formula Recognition:` and `Chart Recognition:` as the
+prompt. The classic PaddleOCR pipeline (PaddleX serving's `/ocr`, with no `model` field) does not
+speak this API and is not supported.
 
 ### System One decision models
 
@@ -306,7 +355,7 @@ about it:
 ```
 
 Each worker probes its engines once they are healthy, with one-token requests to every endpoint
-above (only 2xx counts), so this works for any OpenAI-compatible engine. Features come from
+above and half a second of silence to the audio ones (only 2xx counts), so this works for any OpenAI-compatible engine. Features come from
 llama.cpp's `/props` (tool calling, parallel tool calls, reasoning, vision, audio and video input)
 or, for other engines, from a probe with `tools` (vLLM only accepts it with tool calling on).
 Since a request can land on any instance, a model lists the endpoints and features *all* its
@@ -408,7 +457,8 @@ leaves at once; one that dies drops out when its lease ends (30 s). With the def
 ```bash
 cargo test --workspace     # integration tests need nats-server on PATH; they skip without it
 CLUSFER_REQUIRE_NATS=1 cargo test --workspace     # fail instead of skipping
-CLUSFER_E2E_LLAMACPP=1 cargo test -p clusfer --test llamacpp     # real llama.cpp; downloads ~125 MB
+CLUSFER_E2E_LLAMACPP=1 cargo test -p clusfer --test llamacpp     # real llama.cpp; downloads ~160 MB
+CLUSFER_E2E_WHISPERCPP=~/whisper.cpp cargo test -p clusfer --test whispercpp     # a built whisper.cpp; downloads 78 MB
 ./scripts/install-nats-server.sh v2.15.3 /tmp/nats     # prints the directory to add to PATH
 ./scripts/package.sh x86_64-unknown-linux-musl dist    # a release build, as the release workflow does
 ```

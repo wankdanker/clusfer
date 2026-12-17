@@ -75,6 +75,7 @@ pub async fn run(v: &Values) -> Result<(), String> {
         data_dir,
         llama_server: optional_path(v, "CLUSFER_LLAMA_SERVER"),
         vllm: optional_path(v, "CLUSFER_VLLM"),
+        whisper_server: optional_path(v, "CLUSFER_WHISPER_SERVER"),
         worker_name: match v.str("CLUSFER_WORKER_NAME") {
             "" => crate::hostname(),
             s => s.to_string(),

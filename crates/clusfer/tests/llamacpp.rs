@@ -15,6 +15,8 @@ const MODEL: &str = "tiny=unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M,slots=2,max-
                      lora=bt=unileon-robotics/SmolLM2-135M-Instruct-BehaviorTree-LoRA-GGUF/f16.gguf";
 /// llama.cpp's own test decision model (331 KB): answers System One questions, no text.
 const DECISION: &str = "dec=ggml-org-dev/tiny-Decision-2.0-Kai-0.6B-for-testing-GGUF:Q4_0,slots=2,max-len=512";
+/// BGE small (36 MB), an embedding model: llama.cpp serves it with `--embeddings`.
+const EMBED: &str = "embed=ggml-org/bge-small-en-v1.5-Q8_0-GGUF:Q8_0,endpoints=embeddings,slots=2,max-len=512";
 const KEY: &str = "e2e-key";
 
 struct Proc(Child);
@@ -86,7 +88,7 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     let gw = format!("http://{listen}");
     let _gateway = clusfer(&["gateway", "--listen", &listen], &server.url(), &dir.path().join("gw.log"));
     let mut a = clusfer(
-        &["worker", "--name", "a", "--accel", "cpu", "--data-dir", data, "--model", MODEL],
+        &["worker", "--name", "a", "--accel", "cpu", "--data-dir", data, "--model", MODEL, "--model", EMBED],
         &server.url(),
         &dir.path().join("a.log"),
     );
@@ -309,6 +311,42 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         .unwrap();
     assert_eq!(refused.status(), 400);
 
+    // The embedding model, on worker a only: vectors for each input, and chat is refused.
+    let started = Instant::now();
+    let embedded = loop {
+        let r = client
+            .post(format!("{gw}/v1/embeddings"))
+            .bearer_auth(KEY)
+            .json(&json!({"model": "embed", "input": ["The cat sat on the mat.", "A dog ran in the park."]}))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 200 {
+            break r;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{}: {}\n{}",
+            r.status(),
+            r.text().await.unwrap(),
+            logs()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    assert_eq!(embedded.headers()["x-clusfer-worker"], "a/embed/0");
+    let e: Value = embedded.json().await.unwrap();
+    let vectors = e["data"].as_array().unwrap();
+    assert_eq!(vectors.len(), 2, "{e}");
+    assert_eq!(vectors[0]["embedding"].as_array().map(Vec::len), Some(384), "bge-small has 384 dimensions");
+    let refused = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "embed", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+
     // Worker b's metrics: its own, and llama.cpp's passed through.
     let own = client.get(format!("http://{metrics_addr}/metrics")).send().await.unwrap().text().await.unwrap();
     assert!(own.contains(r#"clusfer_worker_jobs_total{instance="b/dec/0",model="dec",result="2xx"}"#), "{own}");
@@ -325,10 +363,10 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         .unwrap();
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-    // Two instances, each registered under the model's name and the adapter's, and dec.
-    assert_eq!(status["instances"].as_array().unwrap().len(), 5, "{status}");
+    // Two instances, each registered under the model's name and the adapter's, dec and embed.
+    assert_eq!(status["instances"].as_array().unwrap().len(), 6, "{status}");
     let names: Vec<&str> = status["models"].as_array().unwrap().iter().filter_map(|m| m["model"].as_str()).collect();
-    assert_eq!(names, ["bt", "dec", "tiny"], "{status}");
+    assert_eq!(names, ["bt", "dec", "embed", "tiny"], "{status}");
 
     // Stop worker a (drains, then stops its engine); b keeps answering everything.
     terminate(&mut a.0);

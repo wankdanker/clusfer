@@ -6,6 +6,7 @@
 
 pub mod llamacpp;
 pub mod vllm;
+pub mod whispercpp;
 
 use crate::announce::InstanceInfo;
 use crate::hw::{Accel, Hardware};
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 pub enum Kind {
     Vllm,
     LlamaCpp,
+    WhisperCpp,
     External,
 }
 
@@ -30,6 +32,7 @@ impl fmt::Display for Kind {
         f.write_str(match self {
             Kind::Vllm => "vllm",
             Kind::LlamaCpp => "llamacpp",
+            Kind::WhisperCpp => "whispercpp",
             Kind::External => "external",
         })
     }
@@ -50,8 +53,11 @@ pub fn choose(spec: &ModelSpec, hw: &Hardware) -> Result<Kind, String> {
         "external" => return Ok(Kind::External),
         "vllm" => return Ok(Kind::Vllm),
         "llamacpp" | "llama.cpp" | "llama" => return Ok(Kind::LlamaCpp),
+        "whispercpp" | "whisper.cpp" | "whisper" => return Ok(Kind::WhisperCpp),
         "auto" => {}
-        other => return Err(format!("model '{name}': unknown engine '{other}' (vllm, llamacpp, external)")),
+        other => {
+            return Err(format!("model '{name}': unknown engine '{other}' (vllm, llamacpp, whispercpp, external)"));
+        }
     }
     let Some(source) = spec.source.as_deref() else {
         return if spec.get("url").is_some() {
@@ -60,6 +66,9 @@ pub fn choose(spec: &ModelSpec, hw: &Hardware) -> Result<Kind, String> {
             Err(format!("model '{name}': say what to load (--model {name}=org/repo) or give engine=external,url=..."))
         };
     };
+    if whispercpp::is_model(source) {
+        return Ok(Kind::WhisperCpp);
+    }
     if is_gguf(source) {
         return Ok(Kind::LlamaCpp);
     }
@@ -135,11 +144,15 @@ pub fn plan(specs: &[ModelSpec], hw: &Hardware) -> Result<Vec<Plan>, String> {
         if kind == Kind::Vllm && !matches!(hw.accel, Accel::Cuda | Accel::Rocm) {
             return Err(format!("model '{name}': vLLM needs an NVIDIA or AMD GPU and this machine has {}", hw.accel));
         }
-        if kind == Kind::LlamaCpp && mem.is_some() {
-            tracing::warn!(model = %name, "mem= applies to vLLM only; llama.cpp ignores it");
+        if kind != Kind::Vllm && mem.is_some() {
+            tracing::warn!(model = %name, engine = %kind, "mem= applies to vLLM only; ignored");
+        }
+        if kind == Kind::WhisperCpp && !s.loras.is_empty() {
+            return Err(format!("model '{name}': whisper.cpp takes no LoRA adapters"));
         }
         let slots = slots.unwrap_or(match kind {
             Kind::Vllm => vllm::DEFAULT_SLOTS,
+            Kind::WhisperCpp => whispercpp::DEFAULT_SLOTS,
             _ => llamacpp::DEFAULT_SLOTS,
         });
         let pool: Vec<usize> = if !hw.accel.is_gpu() {
@@ -245,6 +258,8 @@ pub struct Settings {
     pub llama_server: Option<PathBuf>,
     /// `vllm` to use instead of finding or installing one.
     pub vllm: Option<PathBuf>,
+    /// `whisper-server` to use instead of finding one on PATH.
+    pub whisper_server: Option<PathBuf>,
     pub worker_name: String,
 }
 
@@ -259,6 +274,9 @@ impl Settings {
 pub struct Programs {
     pub llama_server: Option<PathBuf>,
     pub vllm: Option<PathBuf>,
+    pub whisper_server: Option<PathBuf>,
+    /// whisper.cpp model files, by their source.
+    pub model_files: BTreeMap<String, PathBuf>,
     /// The pinned release, when the worker installed it (unknown for one found on PATH).
     pub llama_version: Option<String>,
     pub vllm_version: Option<String>,
@@ -286,6 +304,16 @@ pub async fn install(
                 let file = llamacpp::lora_file(&l.source, settings).await?;
                 programs.lora_files.insert(l.source.clone(), file);
             }
+        }
+    }
+    if plans.iter().any(|p| p.kind == Kind::WhisperCpp) {
+        programs.whisper_server = Some(whispercpp::ensure(settings)?);
+    }
+    for p in plans.iter().filter(|p| p.kind == Kind::WhisperCpp) {
+        if let Some(src) = &specs[p.spec].source
+            && !programs.model_files.contains_key(src)
+        {
+            programs.model_files.insert(src.clone(), whispercpp::model_file(src, settings).await?);
         }
     }
     if plans.iter().any(|p| p.kind == Kind::Vllm) {
@@ -355,6 +383,18 @@ pub fn start(
                             &loras,
                         )?
                     }
+                    Kind::WhisperCpp => whispercpp::command(
+                        s,
+                        p,
+                        hw,
+                        programs.whisper_server.as_ref().ok_or("whisper-server was not found")?,
+                        s.source
+                            .as_ref()
+                            .and_then(|src| programs.model_files.get(src))
+                            .ok_or("the whisper.cpp model is missing")?,
+                        port,
+                        plans.iter().filter(|q| q.spec == p.spec).count(),
+                    )?,
                     _ => {
                         vllm::command(s, p, hw, programs.vllm.as_ref().ok_or("vLLM is not installed")?, port, settings)?
                     }
@@ -371,6 +411,11 @@ pub fn start(
             Kind::LlamaCpp => Some(s.count("max-len")?.unwrap_or(llamacpp::DEFAULT_MAX_LEN) as u64),
             _ => s.count("max-len")?.map(|n| n as u64),
         };
+        // whisper.cpp serves speech to text and nothing else, so there is nothing to probe.
+        let endpoints = match (s.endpoints()?, p.kind) {
+            (None, Kind::WhisperCpp) => Some(["transcriptions".to_string(), "translations".to_string()].into()),
+            (e, _) => e,
+        };
         let base_info = InstanceInfo {
             model: p.model.clone(),
             base: None,
@@ -379,7 +424,7 @@ pub fn start(
             engine_version: match p.kind {
                 Kind::LlamaCpp => programs.llama_version.clone(),
                 Kind::Vllm => programs.vllm_version.clone(),
-                Kind::External => None,
+                Kind::WhisperCpp | Kind::External => None,
             },
             source: s.source.clone().or_else(|| s.get("url").map(str::to_string)),
             accel: hw.accel,
@@ -387,8 +432,8 @@ pub fn start(
             mem: p.mem,
             slots: p.slots,
             context_length,
-            features: s.endpoints()?.map(|_| Default::default()),
-            endpoints: s.endpoints()?,
+            features: endpoints.as_ref().map(|_| Default::default()),
+            endpoints,
             base_url: base.clone(),
             health_url,
             worker: worker.clone(),
@@ -422,13 +467,11 @@ pub fn start(
         let models: Vec<String> = infos.iter().map(|i| i.model.clone()).collect();
         started.infos.push(infos);
         tracing::info!(instance = %p.label(), engine = %p.kind, models = ?models, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %base, "instance planned");
-        started.instances.push(Instance {
-            models,
-            worker,
-            slots: p.slots,
-            executor: Arc::new(HttpEngine::new(base).with_adapters(adapters)),
-            healthy,
-        });
+        let mut engine = HttpEngine::new(base).with_adapters(adapters);
+        if p.kind == Kind::WhisperCpp {
+            engine = engine.with_translate_at(whispercpp::PATH);
+        }
+        started.instances.push(Instance { models, worker, slots: p.slots, executor: Arc::new(engine), healthy });
     }
     Ok(started)
 }

@@ -28,6 +28,7 @@ clyops = { git = "https://github.com/wankdanker/clyops", tag = "v0.13.1" }
 async-nats = { version = "0.53", default-features = false, features = ["server_2_10", "server_2_11", "ring", "jetstream", "object-store", "nkeys", "nuid"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 bytes = "1"
+multer = "3"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }

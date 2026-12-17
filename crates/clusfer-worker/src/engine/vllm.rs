@@ -204,6 +204,7 @@ mod tests {
             hf_home: dir.join("hf"),
             llama_server: None,
             vllm: None,
+            whisper_server: None,
             worker_name: "w".into(),
         }
     }
@@ -301,6 +302,7 @@ mod tests {
             hf_home: "/d/hf".into(),
             llama_server: None,
             vllm: None,
+            whisper_server: None,
             worker_name: "w".into(),
         };
         let spec = parse(r#"qwen=Qwen/Qwen3-32B,tp=2,max-len=32768,args="--enforce-eager""#).unwrap();

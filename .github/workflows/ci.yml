@@ -98,3 +98,32 @@ jobs:
       - run: cargo test -p clusfer --test llamacpp --locked -- --nocapture
         env:
           CLUSFER_E2E_LLAMACPP: "1"
+
+  e2e-whispercpp:
+    name: End to end (whisper.cpp on CPU)
+    runs-on: ubuntu-latest
+    env:
+      WHISPER_CPP: v1.8.4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nats-server
+        run: ./scripts/install-nats-server.sh "$NATS_VERSION" "$RUNNER_TEMP/nats" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        id: whisper
+        with:
+          path: ${{ runner.temp }}/whisper.cpp
+          key: whisper-cpp-${{ env.WHISPER_CPP }}-${{ runner.os }}
+      # whisper.cpp publishes no Linux binaries: build whisper-server once and cache it.
+      - name: Build whisper-server
+        if: steps.whisper.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$WHISPER_CPP" https://github.com/ggml-org/whisper.cpp "$RUNNER_TEMP/whisper.cpp"
+          cd "$RUNNER_TEMP/whisper.cpp"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+          cmake --build build -j "$(nproc)" --target whisper-server
+      # The worker downloads whisper's tiny English model (78 MB) and transcribes samples/jfk.wav.
+      - run: cargo test -p clusfer --test whispercpp --locked -- --nocapture
+        env:
+          CLUSFER_E2E_WHISPERCPP: ${{ runner.temp }}/whisper.cpp
