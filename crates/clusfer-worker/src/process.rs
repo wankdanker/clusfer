@@ -47,8 +47,17 @@ pub async fn supervise(spec: Spec, instance: String, stop: CancellationToken) {
             Ok(mut child) => {
                 tokio::select! {
                     status = child.wait() => {
+                        let sigill = status.as_ref().is_ok_and(illegal_instruction);
                         let status = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
                         tracing::warn!(instance = %spec.label, %status, "engine exited");
+                        if sigill {
+                            tracing::error!(
+                                instance = %spec.label,
+                                program = %spec.program.display(),
+                                "illegal instruction: the engine was built for a newer CPU than this one; \
+                                 rebuild it here, or for any CPU (llama.cpp/whisper.cpp: -DGGML_NATIVE=OFF)"
+                            );
+                        }
                         crate::metrics::global().restarted(&instance);
                     }
                     _ = stop.cancelled() => {
@@ -68,6 +77,20 @@ pub async fn supervise(spec: Spec, instance: String, stop: CancellationToken) {
             _ = stop.cancelled() => return,
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+/// Whether an engine died of an illegal instruction (a build for another CPU).
+fn illegal_instruction(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGILL)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
     }
 }
 
@@ -158,6 +181,14 @@ mod tests {
         // Restarts carry the instance label the pull loop's metrics use.
         let m = crate::metrics::global().render();
         assert!(m.contains(r#"clusfer_worker_engine_restarts_total{instance="host/t/0"}"#), "{m}");
+    }
+
+    #[tokio::test]
+    async fn an_illegal_instruction_is_recognised() {
+        let status = tokio::process::Command::new("sh").args(["-c", "kill -ILL $$"]).status().await.unwrap();
+        assert!(illegal_instruction(&status));
+        let status = tokio::process::Command::new("sh").args(["-c", "exit 1"]).status().await.unwrap();
+        assert!(!illegal_instruction(&status));
     }
 
     #[tokio::test]

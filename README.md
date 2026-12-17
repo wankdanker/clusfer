@@ -284,6 +284,9 @@ clusfer worker --whisper-server build/bin/whisper-server --model stt=ggerganov/w
 curl $GW/v1/audio/transcriptions -H 'Authorization: Bearer dev-key' -F model=stt -F file=@speech.wav
 ```
 
+The build is tuned to the CPU it was built on; add `-DGGML_NATIVE=OFF` to build for other
+machines (an image, a fleet), or it dies with an illegal instruction there.
+
 `response_format` (`json`, `text`, `srt`, `vtt`, `verbose_json`), `language` and `prompt` pass
 through, and `/v1/audio/translations` reaches the same server with `translate=true` (use a
 multilingual model such as `ggml-small.bin`; the `.en` ones only transcribe). Without `ffmpeg` on

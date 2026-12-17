@@ -114,14 +114,15 @@ jobs:
         id: whisper
         with:
           path: ${{ runner.temp }}/whisper.cpp
-          key: whisper-cpp-${{ env.WHISPER_CPP }}-${{ runner.os }}
-      # whisper.cpp publishes no Linux binaries: build whisper-server once and cache it.
+          key: whisper-cpp-${{ env.WHISPER_CPP }}-${{ runner.os }}-portable
+      # whisper.cpp publishes no Linux binaries: build whisper-server once and cache it, for any
+      # x86-64 CPU (a native build is cached from one runner and dies with SIGILL on another).
       - name: Build whisper-server
         if: steps.whisper.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "$WHISPER_CPP" https://github.com/ggml-org/whisper.cpp "$RUNNER_TEMP/whisper.cpp"
           cd "$RUNNER_TEMP/whisper.cpp"
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF
           cmake --build build -j "$(nproc)" --target whisper-server
       # The worker downloads whisper's tiny English model (78 MB) and transcribes samples/jfk.wav.
       - run: cargo test -p clusfer --test whispercpp --locked -- --nocapture
