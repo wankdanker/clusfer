@@ -26,6 +26,8 @@ pub mod meta {
     pub const ENGINE_VERSION: &str = "engine_version";
     /// What the engine loaded (Hugging Face repo, file or URL).
     pub const SOURCE: &str = "source";
+    /// For a LoRA adapter, the model it adapts.
+    pub const BASE: &str = "base_model";
     /// `cuda`, `rocm`, `metal` or `cpu`.
     pub const ACCEL: &str = "accel";
     /// GPU indices the instance uses, comma-separated.
@@ -115,6 +117,8 @@ pub struct ModelSummary {
     /// What the instances load: a Hugging Face repo (with its GGUF quant), a file or a URL.
     /// More than one means the name is served by different weights.
     pub sources: BTreeSet<String>,
+    /// For a LoRA adapter, the model(s) it adapts.
+    pub bases: BTreeSet<String>,
     pub engines: BTreeSet<String>,
     pub accels: BTreeSet<String>,
     pub regions: BTreeSet<String>,
@@ -145,8 +149,12 @@ pub fn summarize(instances: &[ServiceInstance]) -> BTreeMap<String, ModelSummary
             s.healthy += 1;
             s.slots += num(i, meta::SLOTS).unwrap_or(0) as usize;
         }
-        for (set, key) in [(&mut s.sources, meta::SOURCE), (&mut s.engines, meta::ENGINE), (&mut s.accels, meta::ACCEL)]
-        {
+        for (set, key) in [
+            (&mut s.sources, meta::SOURCE),
+            (&mut s.bases, meta::BASE),
+            (&mut s.engines, meta::ENGINE),
+            (&mut s.accels, meta::ACCEL),
+        ] {
             if let Some(v) = i.metadata.get(key).filter(|v| !v.is_empty()) {
                 set.insert(v.clone());
             }

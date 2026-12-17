@@ -110,6 +110,7 @@ over the file.
 | `CLUSFER_LISTEN` | gateway | Listen address (default `0.0.0.0:8080`) |
 | `CLUSFER_API_KEY` | gateway | Accept one key |
 | `CLUSFER_KEYS_FILE` | gateway | File of `key_id = sha256` lines; `clusfer keys add <id>` makes a key and its line |
+| `CLUSFER_MAX_BODY` | gateway | Largest request body (default 32 MiB) |
 | `CLUSFER_REQUEST_TIMEOUT` | gateway | Longest a request may queue and run (default `300s`) |
 | `CLUSFER_MAX_QUEUE_AGE` | gateway | 429 once a model's oldest waiting job is older than this (default `120s`) |
 | `CLUSFER_AFFINITY` | gateway | `on` (default) or `off`: send a conversation to the instance that has its prompt cached |
@@ -133,6 +134,7 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `args` | More engine arguments, e.g. `args="--enforce-eager"` | |
 | `url` | `external`: the engine's root URL | |
 | `health` | `external`: health URL, or `none` | `<url>/health` |
+| `lora` | A LoRA adapter served as its own model: `lora=name=source` (repeatable) | |
 
 Engines and how the worker gets them:
 
@@ -145,6 +147,14 @@ Engines and how the worker gets them:
 Examples: on 4 GPUs, `--model q=Qwen/Qwen3-8B` runs 4 instances and `--model q=Qwen/Qwen3-32B,tp=2`
 runs 2. On one large GPU, `--model chat=Qwen/Qwen3-30B-A3B,mem=0.6 --model embed=Qwen/Qwen3-Embedding-4B,mem=0.3`
 shares it between two models. Memory shares that add past 0.95 on a GPU are a startup error.
+
+**LoRA adapters.** `--model qwen=Qwen/Qwen3-8B,lora=sql=org/qwen3-sql-lora,lora=chat=/loras/chat`
+serves `qwen`, `sql` and `chat` from the same engine instances, sharing their slots: each name is
+its own queue and its own entry in `/v1/models` (with `"parent": "qwen"`). vLLM takes an adapter as
+a Hugging Face repo or a directory (`--enable-lora`; add `args="--max-lora-rank 64"` for
+higher-rank adapters). llama.cpp takes a GGUF adapter as a file, a URL, or `org/repo/file.gguf` on
+Hugging Face, downloaded once into `<data-dir>/lora`; the worker tells llama.cpp on every request
+which adapter to apply (none for the model's own name).
 
 The worker restarts an engine that exits (backoff up to a minute) and pulls only while its health
 check passes. On shutdown it stops pulling, finishes the requests in hand, then stops its engines.
@@ -261,7 +271,10 @@ only as many as they have free slots, so fast and slow machines balance themselv
 when it takes a job, so a pinned job is moved only if nobody has it. It posts the body to
 its engine, publishes the engine's status and body to the gateway's reply subject (or, for a
 streamed answer, a start frame, the chunks and an end frame), then acknowledges the job. A gateway
-whose client went away publishes on `cancel.<job id>`. Subjects, headers and stream settings are all in `crates/clusfer-proto`.
+whose client went away publishes on `cancel.<job id>`. A request or reply body too big for one
+NATS message (1 MiB by default) goes through the JetStream object store `bodies`, and the
+message names the object; the gateway deletes them when the request ends, and the bucket drops
+anything left behind after 15 minutes. Subjects, headers and stream settings are all in `crates/clusfer-proto`.
 
 Every worker embeds a [Lictor](https://github.com/wankdanker/lictor) agent on its own NATS
 connection and registers each instance (service `clusfer`, namespace `clusfer`) with its model,
@@ -301,10 +314,9 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
    capabilities; `/v1/models` and `clusfer status` from the registry.
 3. Deploy kit: plain Kubernetes manifests (Kustomize, for Flux) for NATS and the gateway, a worker
    image, an install script.
-4. ~~Streamed replies and cancellation on disconnect~~ (done). Still to do: large bodies through
-   the JetStream object store.
+4. ~~Streamed replies, cancellation on disconnect, large bodies~~ (done).
 5. ~~Session affinity~~ (done): a conversation goes to the instance that holds its prompt in cache.
-6. LoRA adapters, each served under its own model name.
+6. ~~LoRA adapters~~ (done): each served under its own model name on the model's instances.
 
 ## License
 

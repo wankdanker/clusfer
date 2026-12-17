@@ -54,6 +54,8 @@ pub struct InstanceInfo {
     pub engine: String,
     pub engine_version: Option<String>,
     pub source: Option<String>,
+    /// For a LoRA adapter, the model it adapts.
+    pub base: Option<String>,
     pub accel: Accel,
     /// The GPUs it uses.
     pub gpus: Vec<Gpu>,
@@ -94,6 +96,7 @@ impl InstanceInfo {
         put(meta::ENGINE, self.engine.clone());
         put(meta::ENGINE_VERSION, self.engine_version.clone().unwrap_or_default());
         put(meta::SOURCE, self.source.clone().unwrap_or_default());
+        put(meta::BASE, self.base.clone().unwrap_or_default());
         put(meta::ACCEL, self.accel.to_string());
         put(meta::GPUS, self.gpus.iter().map(|g| g.index.to_string()).collect::<Vec<_>>().join(","));
         put(meta::GPU_NAME, self.gpus.first().map(|g| g.name.clone()).unwrap_or_default());
@@ -117,7 +120,8 @@ impl InstanceInfo {
                 headers: Default::default(),
                 tls_skip_verify: false,
             });
-            check.id = "health".into();
+            // Check ids are unique per node, and one engine may serve several model names.
+            check.id = format!("health-{}", self.service_id()).chars().take(128).collect();
             check.name = "engine health".into();
             check.interval = Some(Duration::from_secs(5));
             check.timeout = Some(Duration::from_secs(3));
@@ -251,6 +255,7 @@ mod tests {
             engine: "vllm".into(),
             engine_version: Some("0.35.0".into()),
             source: Some("Qwen/Qwen3.5-9B".into()),
+            base: None,
             accel: Accel::Cuda,
             gpus: vec![
                 Gpu { index: 2, name: "NVIDIA L40S".into(), mem_mib: 46068 },
@@ -282,7 +287,8 @@ mod tests {
         assert!(!m.contains_key(meta::CONTEXT_LENGTH));
         assert!(!m.contains_key(meta::ENDPOINTS), "not probed yet");
         assert_eq!(r.checks.len(), 1);
-        assert_eq!(r.checks[0].id, "health");
+        assert_eq!(r.checks[0].id, format!("health-{}", info().service_id()));
+        lictor_types::validate::ident("check id", &r.checks[0].id).unwrap();
         let mut no_health = info();
         no_health.health_url = None;
         no_health.context_length = Some(8192);

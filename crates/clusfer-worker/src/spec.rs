@@ -4,11 +4,23 @@
 //! `qwen`; `tiny,engine=external,url=http://127.0.0.1:8080,slots=4` serves a
 //! server someone else runs. A value with commas goes in double quotes:
 //! `args="--max-num-seqs 64 --enforce-eager"`. A GPU list may use bare commas: `gpus=0,1`.
+//! `lora=name=source` (repeatable) serves a LoRA adapter of the model as its own public
+//! model name.
 
 use std::collections::BTreeMap;
 
 /// Keys a spec may carry.
-pub const KEYS: &[&str] = &["engine", "url", "health", "slots", "gpus", "tp", "replicas", "mem", "max-len", "args"];
+pub const KEYS: &[&str] =
+    &["engine", "url", "health", "slots", "gpus", "tp", "replicas", "mem", "max-len", "args", "lora"];
+
+/// A LoRA adapter served on top of a model, under its own public name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lora {
+    pub name: String,
+    /// vLLM: a Hugging Face repo or a directory. llama.cpp: a GGUF adapter, as a path, a URL,
+    /// or `org/repo/file.gguf` on Hugging Face.
+    pub source: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -17,6 +29,7 @@ pub struct ModelSpec {
     /// What to load: a Hugging Face repo (`org/name`, `org/name:quant` for GGUF) or a local path.
     pub source: Option<String>,
     pub options: BTreeMap<String, String>,
+    pub loras: Vec<Lora>,
 }
 
 impl ModelSpec {
@@ -46,6 +59,7 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
     };
     clusfer_proto::validate_model(&name).map_err(|e| format!("--model '{spec}': {e}"))?;
     let mut options: BTreeMap<String, String> = BTreeMap::new();
+    let mut loras: Vec<Lora> = Vec::new();
     let mut last = String::new();
     for part in parts {
         // `gpus=0,1`: a bare number after gpus= continues its list.
@@ -61,12 +75,26 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
         if !KEYS.contains(&k) {
             return Err(format!("--model '{spec}': unknown key '{k}' (known: {})", KEYS.join(", ")));
         }
+        if k == "lora" {
+            let (n, src) = v
+                .split_once('=')
+                .map(|(n, s)| (n.trim(), s.trim()))
+                .filter(|(_, s)| !s.is_empty())
+                .ok_or_else(|| format!("--model '{spec}': lora= takes name=source, got '{v}'"))?;
+            clusfer_proto::validate_model(n).map_err(|e| format!("--model '{spec}': lora {e}"))?;
+            if n == name || loras.iter().any(|l| l.name == n) {
+                return Err(format!("--model '{spec}': the name '{n}' is used twice"));
+            }
+            loras.push(Lora { name: n.to_string(), source: src.to_string() });
+            last = k.to_string();
+            continue;
+        }
         if options.insert(k.to_string(), v.trim().to_string()).is_some() {
             return Err(format!("--model '{spec}': '{k}' given twice"));
         }
         last = k.to_string();
     }
-    Ok(ModelSpec { name, source, options })
+    Ok(ModelSpec { name, source, options, loras })
 }
 
 /// Split on commas outside double quotes, removing the quotes.
@@ -89,6 +117,24 @@ fn split(s: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loras() {
+        let s =
+            parse("base=org/base-GGUF:Q4_K_M,lora=sql=org/sql-lora/f16.gguf,lora=chat=./chat.gguf,slots=4").unwrap();
+        assert_eq!(
+            s.loras,
+            vec![
+                Lora { name: "sql".into(), source: "org/sql-lora/f16.gguf".into() },
+                Lora { name: "chat".into(), source: "./chat.gguf".into() },
+            ]
+        );
+        assert_eq!(s.get("slots"), Some("4"));
+        assert!(parse("base=x,lora=sql").is_err());
+        assert!(parse("base=x,lora=base=y").is_err());
+        assert!(parse("base=x,lora=a=y,lora=a=z").is_err());
+        assert!(parse("base=x,lora=a b=y").is_err());
+    }
 
     #[test]
     fn name_and_source() {

@@ -6,6 +6,7 @@ use clusfer_proto::{Job, Reply};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Why a job could not produce a reply.
@@ -54,6 +55,7 @@ impl Response {
             worker: worker.to_string(),
             engine_ms: self.started.elapsed().as_millis() as u64,
             body,
+            body_ref: None,
         })
     }
 }
@@ -68,6 +70,9 @@ pub trait Executor: Send + Sync + 'static {
 pub struct HttpEngine {
     base: String,
     client: reqwest::Client,
+    /// Fields added to the body of a request for these model names (llama.cpp's per-request
+    /// LoRA selection).
+    adapters: HashMap<String, serde_json::Value>,
 }
 
 impl HttpEngine {
@@ -78,7 +83,36 @@ impl HttpEngine {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("HTTP client");
-        HttpEngine { base: base.into().trim_end_matches('/').to_string(), client }
+        HttpEngine { base: base.into().trim_end_matches('/').to_string(), client, adapters: HashMap::new() }
+    }
+
+    /// Add `fields` (a JSON object) to the body of every request for the model name it is keyed by.
+    pub fn with_adapters(mut self, adapters: HashMap<String, serde_json::Value>) -> Self {
+        self.adapters = adapters;
+        self
+    }
+
+    /// The body to send: the job's, with its model's adapter fields added.
+    fn body(&self, job: &Job) -> Bytes {
+        if self.adapters.is_empty() {
+            return job.body.clone();
+        }
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&job.body) else {
+            return job.body.clone();
+        };
+        let model = match job.model.as_str() {
+            "" => value["model"].as_str().unwrap_or("").to_string(),
+            m => m.to_string(),
+        };
+        match (self.adapters.get(&model), value.as_object_mut()) {
+            (Some(serde_json::Value::Object(fields)), Some(body)) => {
+                for (k, v) in fields {
+                    body.insert(k.clone(), v.clone());
+                }
+                Bytes::from(serde_json::to_vec(&value).unwrap_or_else(|_| job.body.to_vec()))
+            }
+            _ => job.body.clone(),
+        }
     }
 
     pub fn base(&self) -> &str {
@@ -95,7 +129,7 @@ impl Executor for HttpEngine {
                 .client
                 .post(format!("{}{}", self.base, job.path))
                 .header("content-type", &job.content_type)
-                .body(job.body.clone());
+                .body(self.body(job));
             // The deadline covers waiting for the engine to answer. A whole body must also
             // arrive by then; a stream, once started, runs as long as the engine keeps sending.
             let resp = match tokio::time::timeout(timeout, req.send()).await {
@@ -127,4 +161,39 @@ impl Executor for HttpEngine {
 /// A failure talking to the engine is worth retrying elsewhere.
 fn classify(e: reqwest::Error) -> ExecError {
     ExecError::Retryable(format!("engine request failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(model: &str, body: &str) -> Job {
+        Job {
+            id: "j".into(),
+            model: model.into(),
+            path: "/v1/chat/completions".into(),
+            reply_to: "r".into(),
+            deadline_ms: 0,
+            content_type: "application/json".into(),
+            key_id: String::new(),
+            body: Bytes::from(body.to_string()),
+            body_ref: None,
+        }
+    }
+
+    #[test]
+    fn adapter_fields_go_on_their_models_requests() {
+        let e = HttpEngine::new("http://x").with_adapters(HashMap::from([(
+            "sql".to_string(),
+            serde_json::json!({"lora": [{"id": 0, "scale": 1.0}]}),
+        )]));
+        let body = |j: &Job| serde_json::from_slice::<serde_json::Value>(&e.body(j)).unwrap();
+        let b = body(&job("sql", r#"{"model":"sql","messages":[]}"#));
+        assert_eq!(b["lora"][0]["id"], 0);
+        assert_eq!(b["model"], "sql");
+        // Without the header (an older gateway), the body's model decides.
+        assert_eq!(body(&job("", r#"{"model":"sql"}"#))["lora"][0]["scale"], 1.0);
+        let other = job("other", r#"{"model":"other"}"#);
+        assert_eq!(e.body(&other), other.body, "a name without fields passes untouched");
+    }
 }

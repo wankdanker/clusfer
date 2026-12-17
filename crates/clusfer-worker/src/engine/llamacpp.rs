@@ -159,6 +159,7 @@ pub fn command(
     program: &Path,
     port: u16,
     settings: &Settings,
+    loras: &[std::path::PathBuf],
 ) -> Result<process::Spec, String> {
     let source = spec.source.as_deref().ok_or_else(|| format!("model '{}': no source", spec.name))?;
     let max_len = spec.count("max-len")?.unwrap_or(DEFAULT_MAX_LEN);
@@ -182,6 +183,12 @@ pub fn command(
         ]
         .map(String::from),
     );
+    if !loras.is_empty() {
+        // Every request says which to apply (see engine::start); not applying them at load
+        // is only a default some builds ignore.
+        let list = loras.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(",");
+        args.extend(["--lora".into(), list, "--lora-init-without-apply".into()]);
+    }
     args.extend(extra_args(spec));
     let mut env = vec![
         ("HF_HOME".to_string(), settings.hf_home.display().to_string()),
@@ -195,6 +202,37 @@ pub fn command(
         env.push(("GGML_VK_VISIBLE_DEVICES".into(), list));
     }
     Ok(process::Spec { label: plan.label(), program: program.to_path_buf(), args, env })
+}
+
+/// Where a LoRA adapter's GGUF file is: `source` as a path, or downloaded once from a URL
+/// or from `org/repo/file.gguf` on Hugging Face into `<data-dir>/lora`.
+pub async fn lora_file(source: &str, settings: &Settings) -> Result<std::path::PathBuf, String> {
+    let path = Path::new(source);
+    if path.is_file() {
+        return Ok(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    }
+    let url = lora_url(source).ok_or_else(|| {
+        format!("LoRA '{source}': llama.cpp needs a GGUF adapter: a file, a URL, or org/repo/file.gguf on Hugging Face")
+    })?;
+    let file = url.rsplit('/').next().unwrap_or("adapter.gguf");
+    let dir = settings.data_dir.join("lora");
+    let dest = dir.join(format!("{:08x}-{file}", clusfer_proto::registry::fnv1a(url.as_bytes()) as u32));
+    if dest.is_file() {
+        return Ok(dest);
+    }
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("{}: {e}", dir.display()))?;
+    crate::install::download(&url, &dest, "").await?;
+    Ok(dest)
+}
+
+/// The download URL of a LoRA source that is not a local file.
+pub fn lora_url(source: &str) -> Option<String> {
+    if source.starts_with("https://") || source.starts_with("http://") {
+        return Some(source.to_string());
+    }
+    let parts: Vec<&str> = source.split('/').collect();
+    (parts.len() >= 3 && source.to_ascii_lowercase().ends_with(".gguf") && !source.starts_with('.'))
+        .then(|| format!("https://huggingface.co/{}/{}/resolve/main/{}", parts[0], parts[1], parts[2..].join("/")))
 }
 
 #[cfg(test)]
@@ -238,7 +276,7 @@ mod tests {
         let spec = parse(r#"tiny=Qwen/Qwen3-0.6B-GGUF:Q8_0,slots=2,max-len=2048,args="--threads 3""#).unwrap();
         let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
         assert_eq!(p.kind, Kind::LlamaCpp);
-        let c = command(&spec, p, &hw, Path::new("/bin/llama-server"), 9000, &settings()).unwrap();
+        let c = command(&spec, p, &hw, Path::new("/bin/llama-server"), 9000, &settings(), &[]).unwrap();
         let line = c.display();
         assert!(
             line.starts_with("/bin/llama-server --hf-repo Qwen/Qwen3-0.6B-GGUF:Q8_0 --host 127.0.0.1 --port 9000"),
@@ -260,11 +298,28 @@ mod tests {
         };
         let spec = parse("big=/models/big.gguf,gpus=1").unwrap();
         let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
-        let c = command(&spec, p, &hw, Path::new("llama-server"), 9001, &settings()).unwrap();
+        let c = command(&spec, p, &hw, Path::new("llama-server"), 9001, &settings(), &[]).unwrap();
         assert_eq!(&c.args[..2], &["--model".to_string(), "/models/big.gguf".to_string()]);
         assert!(c.args.windows(2).any(|w| w == ["--n-gpu-layers", "999"]));
         assert!(c.env.contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
         assert!(c.env.contains(&("GGML_VK_VISIBLE_DEVICES".into(), "1".into())));
         assert_eq!(model_args("https://x/y.gguf")[0], "--model-url");
+    }
+
+    #[test]
+    fn loras() {
+        let hw = Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 4, mem_mib: 8192 };
+        let spec = parse("base=org/m-GGUF:Q4_K_M,lora=a=/l/a.gguf,lora=b=/l/b.gguf").unwrap();
+        let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
+        let files = ["/l/a.gguf".into(), "/l/b.gguf".into()];
+        let line = command(&spec, p, &hw, Path::new("llama-server"), 9002, &settings(), &files).unwrap().display();
+        assert!(line.contains("--lora /l/a.gguf,/l/b.gguf --lora-init-without-apply"), "{line}");
+        assert_eq!(
+            lora_url("org/repo/sub/f16.gguf").as_deref(),
+            Some("https://huggingface.co/org/repo/resolve/main/sub/f16.gguf")
+        );
+        assert_eq!(lora_url("https://x/a.gguf").as_deref(), Some("https://x/a.gguf"));
+        assert_eq!(lora_url("org/repo"), None);
+        assert_eq!(lora_url("./local/a.gguf"), None);
     }
 }

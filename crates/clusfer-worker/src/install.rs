@@ -8,19 +8,28 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
-/// Download `url` to `dest`, checking its SHA-256 against `sha256` (lowercase hex).
+/// Download `url` to `dest`, checking its SHA-256 against `sha256` (lowercase hex; empty
+/// skips the check). `HF_TOKEN` is sent to Hugging Face, for gated files.
 pub async fn download(url: &str, dest: &Path, sha256: &str) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| format!("downloading {url}: {e}"))?;
+    let mut req = client.get(url);
+    if url.starts_with("https://huggingface.co/")
+        && let Ok(token) = std::env::var("HF_TOKEN")
+        && !token.is_empty()
+    {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(|e| format!("downloading {url}: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("downloading {url}: HTTP {}", resp.status()));
     }
     let total = resp.content_length();
     tracing::info!(%url, mib = total.map(|b| b / (1024 * 1024)), "downloading");
-    let part = dest.with_extension("part");
+    // Its own temporary file: two workers sharing a data directory may download it at once.
+    let part = dest.with_extension(format!("part-{}-{}", std::process::id(), crate::install::nonce()));
     let mut file = tokio::fs::File::create(&part).await.map_err(|e| format!("{}: {e}", part.display()))?;
     let mut hasher = Sha256::new();
     let mut stream = resp.bytes_stream();
@@ -32,11 +41,25 @@ pub async fn download(url: &str, dest: &Path, sha256: &str) -> Result<(), String
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
     let got = hex(&hasher.finalize());
-    if got != sha256 {
+    if !sha256.is_empty() && got != sha256 {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(format!("{url}: checksum mismatch (expected {sha256}, got {got})"));
     }
-    tokio::fs::rename(&part, dest).await.map_err(|e| format!("{}: {e}", dest.display()))
+    match tokio::fs::rename(&part, dest).await {
+        Ok(()) => Ok(()),
+        // Someone else finished first.
+        Err(_) if dest.is_file() => {
+            let _ = tokio::fs::remove_file(&part).await;
+            Ok(())
+        }
+        Err(e) => Err(format!("{}: {e}", dest.display())),
+    }
+}
+
+/// A number unlikely to repeat, for temporary file names.
+pub fn nonce() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::time::SystemTime::now())
 }
 
 pub fn hex(bytes: &[u8]) -> String {

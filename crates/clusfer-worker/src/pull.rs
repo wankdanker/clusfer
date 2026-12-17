@@ -81,6 +81,14 @@ pub async fn consumer(
         .map_err(js_err)
 }
 
+/// How a worker answers: its connection, and the object store for big bodies.
+pub struct Link {
+    pub client: async_nats::Client,
+    pub bodies: Option<async_nats::jetstream::object_store::ObjectStore>,
+    /// Bodies longer than this go through the object store.
+    pub inline_limit: usize,
+}
+
 /// One queue an instance pulls from.
 struct Queue {
     config: jetstream::consumer::pull::Config,
@@ -152,6 +160,17 @@ pub async fn run(
         subs.push(client.subscribe(s).await.map_err(js_err)?);
     }
     let mut notifications = futures::stream::select_all(subs);
+    let link = Arc::new(Link {
+        bodies: match proto::bodies::bucket(&js, opts.stream_replicas).await {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::warn!(error = %e, "no object store: bodies too big for one message will fail");
+                None
+            }
+        },
+        inline_limit: proto::bodies::inline_limit(client.server_info().max_payload),
+        client: client.clone(),
+    });
 
     let slots = instance.slots.max(1);
     let sem = Arc::new(Semaphore::new(slots));
@@ -219,12 +238,12 @@ pub async fn run(
                 continue;
             }
             let permit = sem.clone().acquire_owned().await.expect("semaphore open");
-            let client = client.clone();
+            let link = link.clone();
             let executor = instance.executor.clone();
             let worker = instance.worker.clone();
             let paused_until = paused_until.clone();
             tokio::spawn(async move {
-                let outcome = handle(&client, msg, executor.as_ref(), &worker, progress_every).await;
+                let outcome = handle(&link, msg, executor.as_ref(), &worker, progress_every).await;
                 if matches!(outcome, Outcome::Retried | Outcome::Failed) {
                     let until = proto::now_ms() + FAILURE_PAUSE.as_millis() as u64;
                     paused_until.fetch_max(until, Ordering::Relaxed);
@@ -282,14 +301,14 @@ async fn cancelled(sub: &mut Option<async_nats::Subscriber>, worker: &str) {
 
 /// Run one delivered job to its outcome.
 pub async fn handle(
-    client: &async_nats::Client,
+    link: &Link,
     msg: jetstream::Message,
     executor: &dyn Executor,
     worker: &str,
     progress_every: Duration,
 ) -> Outcome {
     let delivered = msg.info().map(|i| i.delivered).unwrap_or(1);
-    let job = match Job::decode(msg.headers.as_ref(), msg.payload.clone()) {
+    let mut job = match Job::decode(msg.headers.as_ref(), msg.payload.clone()) {
         Ok(j) => j,
         Err(e) => {
             tracing::warn!(error = %e, subject = %msg.subject, "unreadable job; dropping");
@@ -298,14 +317,29 @@ pub async fn handle(
         }
     };
     // Tell the gateway it is taken: a pinned job then stays here rather than moving on.
-    let _ =
-        client.publish_with_headers(job.reply_to.clone(), proto::accepted_headers(worker), Default::default()).await;
+    let _ = link
+        .client
+        .publish_with_headers(job.reply_to.clone(), proto::accepted_headers(worker), Default::default())
+        .await;
+    if let Some(name) = job.body_ref.clone() {
+        let fetched = match &link.bodies {
+            Some(store) => proto::bodies::get(store, &name).await,
+            None => Err("no object store".to_string()),
+        };
+        match fetched {
+            Ok(b) => job.body = b,
+            Err(e) => {
+                let last_try = delivered >= limits::MAX_DELIVER;
+                return retry_or_fail(link, &msg, &job, worker, delivered, last_try, e).await;
+            }
+        }
+    }
     if job.remaining().is_none() {
         tracing::info!(job = %job.id, "deadline passed before it ran; not running it");
-        return finish(client, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed in the queue")).await;
+        return finish(link, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed in the queue")).await;
     }
     // Listen for the gateway giving up on this job before starting it.
-    let mut cancel = client.subscribe(proto::cancel_subject(&job.id)).await.ok();
+    let mut cancel = link.client.subscribe(proto::cancel_subject(&job.id)).await.ok();
 
     // Keep JetStream from redelivering a long job (or a long stream) while it is still running.
     let _progress = AbortOnDrop({
@@ -330,16 +364,15 @@ pub async fn handle(
     match result {
         Ok(resp) if resp.status < 500 => match resp.body {
             Body::Whole(_) => match resp.into_reply(worker).await {
-                Ok(reply) => finish(client, &msg, &job, reply).await,
-                Err(e) => retry_or_fail(client, &msg, &job, worker, delivered, last_try, e.to_string()).await,
+                Ok(reply) => finish(link, &msg, &job, reply).await,
+                Err(e) => retry_or_fail(link, &msg, &job, worker, delivered, last_try, e.to_string()).await,
             },
             Body::Stream(chunks) => {
-                stream_out(client, &msg, &job, worker, resp.status, resp.content_type, resp.started, chunks, cancel)
-                    .await
+                stream_out(link, &msg, &job, worker, resp.status, resp.content_type, resp.started, chunks, cancel).await
             }
         },
         Err(ExecError::Deadline) => {
-            finish(client, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed while running")).await
+            finish(link, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed while running")).await
         }
         Ok(resp) => {
             let status = resp.status;
@@ -347,14 +380,14 @@ pub async fn handle(
                 Ok(r) => format!("engine answered {status}: {}", String::from_utf8_lossy(&r.body)),
                 Err(e) => format!("engine answered {status}, then: {e}"),
             };
-            retry_or_fail(client, &msg, &job, worker, delivered, last_try, detail).await
+            retry_or_fail(link, &msg, &job, worker, delivered, last_try, detail).await
         }
-        Err(e) => retry_or_fail(client, &msg, &job, worker, delivered, last_try, e.to_string()).await,
+        Err(e) => retry_or_fail(link, &msg, &job, worker, delivered, last_try, e.to_string()).await,
     }
 }
 
 async fn retry_or_fail(
-    client: &async_nats::Client,
+    link: &Link,
     msg: &jetstream::Message,
     job: &Job,
     worker: &str,
@@ -365,7 +398,7 @@ async fn retry_or_fail(
     if last_try {
         tracing::warn!(job = %job.id, delivered, %detail, "failed on its last delivery");
         let message = format!("failed after {delivered} attempts; last: {detail}");
-        match finish(client, msg, job, Reply::error(502, worker, "upstream_error", &message)).await {
+        match finish(link, msg, job, Reply::error(502, worker, "upstream_error", &message)).await {
             Outcome::Replied(_) => Outcome::Failed,
             other => other,
         }
@@ -387,7 +420,7 @@ async fn cancel_job(msg: &jetstream::Message, job: &Job) -> Outcome {
 /// has part of the answer, so a failure ends the stream with an error instead.
 #[allow(clippy::too_many_arguments)]
 async fn stream_out(
-    client: &async_nats::Client,
+    link: &Link,
     msg: &jetstream::Message,
     job: &Job,
     worker: &str,
@@ -401,7 +434,7 @@ async fn stream_out(
     let send = |frame: Frame, seq: &mut u64| {
         let (h, body) = frame.encode(worker, *seq);
         *seq += 1;
-        client.publish_with_headers(job.reply_to.clone(), h, body)
+        link.client.publish_with_headers(job.reply_to.clone(), h, body)
     };
     if let Err(e) = send(Frame::Start { status, content_type }, &mut seq).await {
         tracing::warn!(job = %job.id, error = %e, "could not start the reply; leaving the job for redelivery");
@@ -438,17 +471,29 @@ async fn stream_out(
     drop(chunks);
     let engine_ms = started.elapsed().as_millis() as u64;
     let _ = send(Frame::End { error, engine_ms }, &mut seq).await;
-    let _ = client.flush().await;
+    let _ = link.client.flush().await;
     if let Err(e) = msg.ack().await {
         tracing::warn!(job = %job.id, error = %e, "ack failed; the job may run again");
     }
     Outcome::Replied(status)
 }
 
-/// Send the reply, then acknowledge: a job leaves the queue only once answered.
-async fn finish(client: &async_nats::Client, msg: &jetstream::Message, job: &Job, reply: Reply) -> Outcome {
+/// Send the reply, then acknowledge: a job leaves the queue only once answered. A body too
+/// big for one message goes through the object store.
+async fn finish(link: &Link, msg: &jetstream::Message, job: &Job, mut reply: Reply) -> Outcome {
     let status = reply.status;
-    if let Err(e) = client.publish_with_headers(job.reply_to.clone(), reply.headers(), reply.body).await {
+    if reply.body.len() > link.inline_limit {
+        let name = proto::bodies::reply_object(&job.id);
+        let stored = match &link.bodies {
+            Some(store) => proto::bodies::put(store, &name, &reply.body).await,
+            None => Err("no object store".to_string()),
+        };
+        reply = match stored {
+            Ok(()) => Reply { body: Default::default(), body_ref: Some(name), ..reply },
+            Err(e) => Reply::error(502, &reply.worker, "upstream_error", &format!("the reply is too big to send: {e}")),
+        };
+    }
+    if let Err(e) = link.client.publish_with_headers(job.reply_to.clone(), reply.headers(), reply.body).await {
         tracing::warn!(job = %job.id, error = %e, "could not send reply; leaving the job for redelivery");
         return Outcome::Retried;
     }

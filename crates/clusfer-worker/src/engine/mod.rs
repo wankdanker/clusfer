@@ -2,7 +2,7 @@
 //!
 //! A model spec becomes one or more *instances*, each an engine process on its own
 //! localhost port (or, for `engine=external`, a server someone else runs). Every instance
-//! gets its own pull loop.
+//! gets its own pull loop, and serves the model's name plus one per LoRA adapter.
 
 pub mod llamacpp;
 pub mod vllm;
@@ -102,6 +102,12 @@ pub const MEM_DEFAULT: f64 = 0.90;
 
 /// Place every spec's instances on the hardware.
 pub fn plan(specs: &[ModelSpec], hw: &Hardware) -> Result<Vec<Plan>, String> {
+    let mut names = std::collections::BTreeSet::new();
+    for n in specs.iter().flat_map(|s| std::iter::once(&s.name).chain(s.loras.iter().map(|l| &l.name))) {
+        if !names.insert(n) {
+            return Err(format!("the model name '{n}' is given twice"));
+        }
+    }
     let mut plans = Vec::new();
     for (i, s) in specs.iter().enumerate() {
         let kind = choose(s, hw)?;
@@ -255,16 +261,31 @@ pub struct Programs {
     /// The pinned release, when the worker installed it (unknown for one found on PATH).
     pub llama_version: Option<String>,
     pub vllm_version: Option<String>,
+    /// llama.cpp LoRA adapter files, by their source.
+    pub lora_files: BTreeMap<String, PathBuf>,
 }
 
-/// Find or install every engine the plans use.
-pub async fn install(plans: &[Plan], hw: &Hardware, settings: &Settings) -> Result<Programs, String> {
+/// Find or install every engine the plans use, and fetch llama.cpp's LoRA adapters.
+pub async fn install(
+    specs: &[ModelSpec],
+    plans: &[Plan],
+    hw: &Hardware,
+    settings: &Settings,
+) -> Result<Programs, String> {
     let mut programs = Programs::default();
     let managed = |p: &PathBuf| p.starts_with(settings.engines_dir());
     if plans.iter().any(|p| p.kind == Kind::LlamaCpp) {
         let bin = llamacpp::ensure(hw, settings).await?;
         programs.llama_version = managed(&bin).then(|| llamacpp::BUILD.to_string());
         programs.llama_server = Some(bin);
+    }
+    for p in plans.iter().filter(|p| p.kind == Kind::LlamaCpp) {
+        for l in &specs[p.spec].loras {
+            if !programs.lora_files.contains_key(&l.source) {
+                let file = llamacpp::lora_file(&l.source, settings).await?;
+                programs.lora_files.insert(l.source.clone(), file);
+            }
+        }
     }
     if plans.iter().any(|p| p.kind == Kind::Vllm) {
         let bin = vllm::ensure(hw, settings).await?;
@@ -277,8 +298,8 @@ pub async fn install(plans: &[Plan], hw: &Hardware, settings: &Settings) -> Resu
 /// Engines started by [`start`].
 pub struct Started {
     pub instances: Vec<Instance>,
-    /// What to register for each instance, in the same order.
-    pub infos: Vec<InstanceInfo>,
+    /// What to register for each instance, in the same order: one per model name it serves.
+    pub infos: Vec<Vec<InstanceInfo>>,
     /// Supervisor tasks; they end once the engine-stop token is cancelled and the engines exit.
     pub supervisors: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -317,14 +338,22 @@ pub fn start(
             kind => {
                 let port = process::free_port().map_err(|e| format!("no free port for {}: {e}", p.label()))?;
                 let spec = match kind {
-                    Kind::LlamaCpp => llamacpp::command(
-                        s,
-                        p,
-                        hw,
-                        programs.llama_server.as_ref().ok_or("llama.cpp is not installed")?,
-                        port,
-                        settings,
-                    )?,
+                    Kind::LlamaCpp => {
+                        let loras = s
+                            .loras
+                            .iter()
+                            .map(|l| programs.lora_files.get(&l.source).cloned().ok_or("a LoRA adapter is missing"))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        llamacpp::command(
+                            s,
+                            p,
+                            hw,
+                            programs.llama_server.as_ref().ok_or("llama.cpp is not installed")?,
+                            port,
+                            settings,
+                            &loras,
+                        )?
+                    }
                     _ => {
                         vllm::command(s, p, hw, programs.vllm.as_ref().ok_or("vLLM is not installed")?, port, settings)?
                     }
@@ -341,8 +370,9 @@ pub fn start(
             Kind::LlamaCpp => Some(s.count("max-len")?.unwrap_or(llamacpp::DEFAULT_MAX_LEN) as u64),
             _ => s.count("max-len")?.map(|n| n as u64),
         };
-        started.infos.push(InstanceInfo {
+        let base_info = InstanceInfo {
             model: p.model.clone(),
+            base: None,
             n: p.n,
             engine: p.kind.to_string(),
             engine_version: match p.kind {
@@ -361,13 +391,41 @@ pub fn start(
             base_url: base.clone(),
             health_url,
             worker: worker.clone(),
-        });
-        tracing::info!(instance = %p.label(), engine = %p.kind, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %base, "instance planned");
+        };
+        // Each adapter is its own model on the same instance. llama.cpp loads them all and is
+        // told on every request which to apply: none for the model itself (it would apply
+        // them all otherwise), just the one for an adapter's name. vLLM and external servers
+        // serve each adapter under its name already.
+        let mut infos = vec![base_info.clone()];
+        let mut adapters = std::collections::HashMap::new();
+        let scales = |on: Option<usize>| {
+            let list: Vec<_> = (0..s.loras.len())
+                .map(|id| serde_json::json!({ "id": id, "scale": if Some(id) == on { 1.0 } else { 0.0 } }))
+                .collect();
+            serde_json::json!({ "lora": list })
+        };
+        if p.kind == Kind::LlamaCpp && !s.loras.is_empty() {
+            adapters.insert(p.model.clone(), scales(None));
+        }
+        for (i, l) in s.loras.iter().enumerate() {
+            infos.push(InstanceInfo {
+                model: l.name.clone(),
+                base: Some(p.model.clone()),
+                source: Some(l.source.clone()),
+                ..base_info.clone()
+            });
+            if p.kind == Kind::LlamaCpp {
+                adapters.insert(l.name.clone(), scales(Some(i)));
+            }
+        }
+        let models: Vec<String> = infos.iter().map(|i| i.model.clone()).collect();
+        started.infos.push(infos);
+        tracing::info!(instance = %p.label(), engine = %p.kind, models = ?models, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %base, "instance planned");
         started.instances.push(Instance {
-            models: vec![p.model.clone()],
+            models,
             worker,
             slots: p.slots,
-            executor: Arc::new(HttpEngine::new(base)),
+            executor: Arc::new(HttpEngine::new(base).with_adapters(adapters)),
             healthy,
         });
     }

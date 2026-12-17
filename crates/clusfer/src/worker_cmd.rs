@@ -77,7 +77,7 @@ pub async fn run(v: &Values) -> Result<(), String> {
             s => s.to_string(),
         },
     };
-    let programs = engine::install(&plans, &hw, &settings).await?;
+    let programs = engine::install(&specs, &plans, &hw, &settings).await?;
     if v.bool("CLUSFER_INSTALL_ONLY") {
         tracing::info!(data_dir = %settings.data_dir.display(), "engines installed");
         return Ok(());
@@ -100,8 +100,10 @@ pub async fn run(v: &Values) -> Result<(), String> {
         let client = crate::connect(v, "worker").await?;
         let announcer = Announcer::start(client.clone(), &registry, node_id.clone(), &hw).await?;
         tracing::info!(node = %node_id, namespace = %registry.namespace, region = %registry.region, "registered with Lictor");
-        for (info, inst) in infos.into_iter().zip(&started.instances) {
-            announcer.announce(info, inst.healthy.clone()).await?;
+        for (names, inst) in infos.into_iter().zip(&started.instances) {
+            for info in names {
+                announcer.announce(info, inst.healthy.clone()).await?;
+            }
         }
         let mut tasks = Vec::new();
         for inst in started.instances {

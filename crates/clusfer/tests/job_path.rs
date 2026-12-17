@@ -210,6 +210,7 @@ async fn register(nats_url: &str, model: &str, name: &str, slots: usize, health_
     let announcer = Announcer::start(client, &RegistrySettings::default(), node, &hw).await.unwrap();
     let info = InstanceInfo {
         model: model.into(),
+        base: None,
         n: 0,
         engine: "external".into(),
         engine_version: None,
@@ -799,4 +800,41 @@ async fn a_request_pinned_to_a_busy_instance_moves_on() {
         2,
         "the first turn and the pinned one; the moved one did not run there"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bodies_bigger_than_a_nats_message_go_through_the_object_store() {
+    setup();
+    let Some(server) = nats() else { return };
+    let engine = stub(Mode::Ok, "a").await;
+    let _w = worker(&server.url(), "m", "a/m/0", &engine, 2, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "m").await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "m").await;
+    // nats-server's default payload limit is 1 MiB; the stub echoes the message back, so
+    // the reply is as big as the request.
+    let big = "x".repeat(1_500_000);
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", gw.url))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "m", "messages": [{"role": "user", "content": big}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["echo"].as_str().map(str::len), Some(1_500_000));
+
+    // Both objects are gone once the request is over.
+    let js = jetstream::new(async_nats::connect(server.url()).await.unwrap());
+    let store = js.get_object_store(clusfer_proto::BODIES_BUCKET).await.unwrap();
+    let mut left = 1;
+    for _ in 0..50 {
+        left = store.list().await.unwrap().count().await;
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(left, 0, "bodies were left in the object store");
 }

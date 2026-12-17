@@ -10,7 +10,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MODEL: &str = "tiny=unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M,slots=2,max-len=1024";
+/// SmolLM2 with a LoRA adapter for it (4.9 MB), served as `bt`.
+const MODEL: &str = "tiny=unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M,slots=2,max-len=1024,\
+                     lora=bt=unileon-robotics/SmolLM2-135M-Instruct-BehaviorTree-LoRA-GGUF/f16.gguf";
 const KEY: &str = "e2e-key";
 
 struct Proc(Child);
@@ -190,7 +192,7 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     let model = loop {
         let list: Value =
             client.get(format!("{gw}/v1/models")).bearer_auth(KEY).send().await.unwrap().json().await.unwrap();
-        let m = list["data"][0].clone();
+        let m = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "tiny").cloned().unwrap_or_default();
         if m["clusfer"]["healthy"] == 2 && m["capabilities"]["endpoints"].is_array() {
             break m;
         }
@@ -212,6 +214,40 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         .await
         .unwrap();
     assert_eq!(refused.status(), 400);
+
+    // The LoRA adapter is its own model on the same instances, and changes the answer.
+    let list: Value =
+        client.get(format!("{gw}/v1/models")).bearer_auth(KEY).send().await.unwrap().json().await.unwrap();
+    let bt = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "bt").expect("the adapter is listed");
+    assert_eq!(bt["parent"], "tiny", "{bt}");
+    assert_eq!(bt["clusfer"]["healthy"], 2, "{bt}");
+    assert_eq!(
+        bt["clusfer"]["sources"],
+        json!(["unileon-robotics/SmolLM2-135M-Instruct-BehaviorTree-LoRA-GGUF/f16.gguf"]),
+        "{bt}"
+    );
+    let answer = |model: &'static str| {
+        let client = client.clone();
+        let gw = gw.clone();
+        async move {
+            let r = client
+                .post(format!("{gw}/v1/chat/completions"))
+                .bearer_auth(KEY)
+                .json(&json!({
+                    "model": model, "max_tokens": 24, "temperature": 0, "seed": 1,
+                    "messages": [{"role": "user", "content": "Make the robot pick up the cup"}],
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            let b: Value = r.json().await.unwrap();
+            b["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string()
+        }
+    };
+    let (base, adapted, base_again) = (answer("tiny").await, answer("bt").await, answer("tiny").await);
+    assert_eq!(base, base_again, "greedy answers repeat");
+    assert_ne!(base, adapted, "the adapter changed nothing:\n{base}");
     let status = Command::new(env!("CARGO_BIN_EXE_clusfer"))
         .args(["status", "--json"])
         .env("CLUSFER_NATS_URL", server.url())
@@ -219,8 +255,10 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         .unwrap();
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["instances"].as_array().unwrap().len(), 2, "{status}");
-    assert_eq!(status["models"][0]["model"], "tiny");
+    // Two instances, each registered under the model's name and the adapter's.
+    assert_eq!(status["instances"].as_array().unwrap().len(), 4, "{status}");
+    let names: Vec<&str> = status["models"].as_array().unwrap().iter().filter_map(|m| m["model"].as_str()).collect();
+    assert_eq!(names, ["bt", "tiny"], "{status}");
 
     // Stop worker a (drains, then stops its engine); b keeps answering everything.
     terminate(&mut a.0);

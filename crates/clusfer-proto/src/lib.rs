@@ -17,6 +17,7 @@ use async_nats::jetstream::{consumer, stream};
 use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod bodies;
 pub mod queue;
 pub mod registry;
 
@@ -30,7 +31,7 @@ pub const REPLIES_PREFIX: &str = "replies";
 pub const NOTIFY_PREFIX: &str = "notify";
 /// Subject prefix of cancellations: `cancel.<job id>`.
 pub const CANCEL_PREFIX: &str = "cancel";
-/// Object store for bodies too large to go inline (not yet used by the MVP).
+/// Object store for bodies too large to go inline (see [`bodies`]).
 pub const BODIES_BUCKET: &str = "bodies";
 
 /// Job and reply header names.
@@ -53,6 +54,8 @@ pub mod header {
     pub const ENGINE_MS: &str = "Clusfer-Engine-Ms";
     /// Passed through in both directions.
     pub const CONTENT_TYPE: &str = "Content-Type";
+    /// On jobs and whole replies: the body is in the `bodies` object store under this name.
+    pub const BODY_REF: &str = "Clusfer-Body-Ref";
     /// The public model name the request asked for (picks a LoRA adapter on engines that
     /// serve several names).
     pub const MODEL: &str = "Clusfer-Model";
@@ -240,6 +243,8 @@ pub struct Job {
     pub content_type: String,
     pub key_id: String,
     pub body: Bytes,
+    /// Set when the body is in the object store (and `body` is empty).
+    pub body_ref: Option<String>,
 }
 
 impl Job {
@@ -257,6 +262,9 @@ impl Job {
         h.insert(header::CONTENT_TYPE, self.content_type.as_str());
         if !self.key_id.is_empty() {
             h.insert(header::KEY_ID, self.key_id.as_str());
+        }
+        if let Some(r) = &self.body_ref {
+            h.insert(header::BODY_REF, r.as_str());
         }
         h
     }
@@ -279,6 +287,7 @@ impl Job {
             content_type: optional(h, header::CONTENT_TYPE).unwrap_or_else(|| "application/json".into()),
             key_id: optional(h, header::KEY_ID).unwrap_or_default(),
             body,
+            body_ref: optional(h, header::BODY_REF),
         })
     }
 
@@ -297,6 +306,8 @@ pub struct Reply {
     pub worker: String,
     pub engine_ms: u64,
     pub body: Bytes,
+    /// Set when the body is in the object store (and `body` is empty).
+    pub body_ref: Option<String>,
 }
 
 impl Reply {
@@ -311,6 +322,7 @@ impl Reply {
             worker: worker.into(),
             engine_ms: 0,
             body: Bytes::from(body),
+            body_ref: None,
         }
     }
 
@@ -320,6 +332,9 @@ impl Reply {
         h.insert(header::CONTENT_TYPE, self.content_type.as_str());
         h.insert(header::WORKER, self.worker.as_str());
         h.insert(header::ENGINE_MS, self.engine_ms.to_string().as_str());
+        if let Some(r) = &self.body_ref {
+            h.insert(header::BODY_REF, r.as_str());
+        }
         h
     }
 
@@ -333,6 +348,7 @@ impl Reply {
             worker: optional(h, header::WORKER).unwrap_or_default(),
             engine_ms: optional(h, header::ENGINE_MS).and_then(|s| s.parse().ok()).unwrap_or(0),
             body,
+            body_ref: optional(h, header::BODY_REF),
         })
     }
 }
@@ -499,6 +515,7 @@ mod tests {
             content_type: "application/json".into(),
             key_id: "vidx".into(),
             body: Bytes::from_static(b"{}"),
+            body_ref: Some("req-01JF".into()),
         };
         let back = Job::decode(Some(&job.headers()), job.body.clone()).unwrap();
         assert_eq!(back, job);
@@ -517,6 +534,7 @@ mod tests {
             content_type: String::new(),
             key_id: String::new(),
             body: Bytes::new(),
+            body_ref: None,
         }
         .headers();
         assert!(matches!(Job::decode(Some(&h), Bytes::new()), Err(ProtoError::InvalidHeader(header::PATH, _))));

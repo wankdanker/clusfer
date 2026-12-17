@@ -122,7 +122,7 @@ impl Config {
             auth,
             request_timeout: Duration::from_secs(300),
             max_queue_age: Duration::from_secs(120),
-            max_body: 4 * 1024 * 1024,
+            max_body: 32 * 1024 * 1024,
             stream_replicas: 1,
             registry_namespace: registry::DEFAULT_NAMESPACE.into(),
             registry_buckets: registry::DEFAULT_BUCKET_PREFIX.into(),
@@ -155,6 +155,10 @@ pub struct Gateway {
     /// The registry catalog, once its buckets exist (the first worker creates them).
     observer: Arc<OnceLock<Observer>>,
     affinity: affinity::Affinity,
+    /// Object store for bodies too big for one message.
+    bodies: Option<async_nats::jetstream::object_store::ObjectStore>,
+    /// Bodies longer than this go through the object store.
+    inline_limit: usize,
 }
 
 impl Gateway {
@@ -162,6 +166,14 @@ impl Gateway {
     pub async fn start(client: async_nats::Client, cfg: Config) -> Result<Arc<Gateway>, GatewayError> {
         let js = jetstream::new(client.clone());
         let stream = proto::queue::ensure_stream(&js, cfg.stream_replicas).await.map_err(GatewayError::Nats)?;
+        let bodies = match proto::bodies::bucket(&js, cfg.stream_replicas).await {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::warn!(error = %e, "no object store: bodies too big for one message will be refused");
+                None
+            }
+        };
+        let inline_limit = proto::bodies::inline_limit(client.server_info().max_payload);
         let mut replies = client
             .subscribe(proto::reply_wildcard(&cfg.gateway_id))
             .await
@@ -225,6 +237,8 @@ impl Gateway {
             queue_cache: Mutex::default(),
             observer,
             affinity: affinity::Affinity::new(cfg.affinity_ttl, cfg.affinity_max),
+            bodies,
+            inline_limit,
             cfg,
         }))
     }
@@ -326,6 +340,8 @@ struct Request {
     started: Instant,
     /// The job's stream sequence, once queued.
     seq: Option<u64>,
+    /// The object holding the request body, when it was too big for the message.
+    body_object: Option<String>,
     /// The first worker to answer the job; anything from another one is a duplicate.
     owner: Option<String>,
     /// Duplicates already told to stop.
@@ -423,6 +439,9 @@ impl Request {
 impl Drop for Request {
     fn drop(&mut self) {
         self.gw.pending.lock().expect("pending").remove(&self.id);
+        if let (Some(name), Some(store)) = (self.body_object.take(), self.gw.bodies.clone()) {
+            tokio::spawn(async move { proto::bodies::delete(&store, &name).await });
+        }
         if !self.recorded {
             // nginx's "client closed request".
             self.record(499, None, 0, false);
@@ -617,7 +636,9 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
             .to_string(),
         key_id: key_id.clone(),
         body,
+        body_ref: None,
     };
+    let mut job = job;
     let (tx, mut rx) = mpsc::unbounded_channel();
     gw.pending.lock().expect("pending").insert(id.clone(), tx);
     let mut req = Request {
@@ -627,6 +648,7 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         model: model.clone(),
         started,
         seq: None,
+        body_object: None,
         owner: None,
         cancelled: Default::default(),
         affinity_key,
@@ -635,6 +657,22 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         recorded: false,
     };
 
+    // A body too big for one message goes through the object store.
+    if job.body.len() > gw.inline_limit {
+        let name = proto::bodies::request_object(&id);
+        let stored = match &gw.bodies {
+            Some(store) => proto::bodies::put(store, &name, &job.body).await,
+            None => Err("no object store".into()),
+        };
+        if let Err(e) = stored {
+            tracing::warn!(job = %id, error = %e, "could not store a large body");
+            req.record(503, None, 0, false);
+            return error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "could not queue the request");
+        }
+        req.body_object = Some(name.clone());
+        job.body = Bytes::new();
+        job.body_ref = Some(name);
+    }
     let subject = match &pinned {
         Some(w) => proto::pin_subject(&model, &proto::pin_token(w)),
         None => proto::job_subject(&model),
@@ -681,8 +719,26 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
         return error(StatusCode::GATEWAY_TIMEOUT, "timeout", "no reply before the deadline");
     };
     match first {
-        ReplyMsg::Whole(reply) => {
+        ReplyMsg::Whole(mut reply) => {
             req.answered = true;
+            if let Some(name) = reply.body_ref.take() {
+                let fetched = match &gw.bodies {
+                    Some(store) => {
+                        let b = proto::bodies::get(store, &name).await;
+                        proto::bodies::delete(store, &name).await;
+                        b
+                    }
+                    None => Err("no object store".into()),
+                };
+                match fetched {
+                    Ok(b) => reply.body = b,
+                    Err(e) => {
+                        tracing::warn!(job = %id, error = %e, "could not read a large reply");
+                        req.record(502, None, reply.engine_ms, false);
+                        return error(StatusCode::BAD_GATEWAY, "server_error", "could not read the reply");
+                    }
+                }
+            }
             req.record(reply.status, metrics::usage(&reply.body), reply.engine_ms, false);
             reply_response(&req, reply)
         }
@@ -720,6 +776,10 @@ fn model_object(m: &ModelSummary) -> serde_json::Value {
             "regions": m.regions,
         }
     });
+    // vLLM's name for the model a LoRA adapter is served on.
+    if let Some(base) = m.bases.first() {
+        o["parent"] = base.clone().into();
+    }
     if let Some(ctx) = m.context_length {
         o["max_model_len"] = ctx.into();
         o["context_length"] = ctx.into();

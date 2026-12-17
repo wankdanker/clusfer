@@ -273,6 +273,7 @@ dependencies = [
  "lictor-types",
  "serde",
  "thiserror",
+ "tokio",
  "ulid",
 ]
 

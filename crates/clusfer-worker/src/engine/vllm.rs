@@ -157,6 +157,15 @@ pub fn command(
     if let Some(len) = spec.count("max-len")? {
         args.extend(["--max-model-len".into(), len.to_string()]);
     }
+    if !spec.loras.is_empty() {
+        args.extend([
+            "--enable-lora".into(),
+            "--max-loras".into(),
+            spec.loras.len().to_string(),
+            "--lora-modules".into(),
+        ]);
+        args.extend(spec.loras.iter().map(|l| format!("{}={}", l.name, l.source)));
+    }
     args.extend(extra_args(spec));
     let mut env = vec![
         ("HF_HOME".to_string(), settings.hf_home.display().to_string()),
@@ -197,6 +206,13 @@ mod tests {
             c.display(),
             "/v/bin/vllm serve Qwen/Qwen3-32B --host 127.0.0.1 --port 8100 --served-model-name qwen --max-num-seqs 64 \
              --tensor-parallel-size 2 --gpu-memory-utilization 0.9 --max-model-len 32768 --enforce-eager"
+        );
+        let spec = parse("q=Qwen/Qwen3-8B,lora=sql=org/sql-lora,lora=chat=/loras/chat").unwrap();
+        let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
+        let line = command(&spec, p, &hw, Path::new("vllm"), 8101, &settings).unwrap().display();
+        assert!(
+            line.contains("--enable-lora --max-loras 2 --lora-modules sql=org/sql-lora chat=/loras/chat"),
+            "{line}"
         );
         assert!(c.env.contains(&("CUDA_VISIBLE_DEVICES".into(), "2,3".into())));
         assert_eq!(c.label, "qwen/1");
