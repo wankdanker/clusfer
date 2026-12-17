@@ -1,0 +1,21 @@
+# Builds the image from source, for the compose example without a release:
+#   docker compose -f deploy/docker/compose.yaml build
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p clusfer
+
+FROM ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libgomp1 libssl3 libvulkan1 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --home-dir /var/lib/clusfer --create-home clusfer
+COPY --from=build /src/target/release/clusfer /usr/bin/clusfer
+ENV CLUSFER_LISTEN=0.0.0.0:8080 \
+    CLUSFER_DATA_DIR=/var/lib/clusfer
+USER clusfer
+WORKDIR /var/lib/clusfer
+VOLUME /var/lib/clusfer
+EXPOSE 8080
+ENTRYPOINT ["/usr/bin/clusfer"]
+CMD ["gateway"]

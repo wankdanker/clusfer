@@ -1,9 +1,18 @@
-# Used by the release workflow: copies the prebuilt static binary for each platform.
-# This is the gateway image (and a base for workers that use engine=external).
-FROM gcr.io/distroless/static-debian12:nonroot
+# One image for the gateway and the worker. The binary is static, but the engines a worker
+# installs are not: llama.cpp's release builds need glibc 2.34+, libstdc++, OpenMP, OpenSSL and,
+# for the GPU build, the Vulkan loader; vLLM brings its own Python and CUDA libraries through uv.
+FROM ubuntu:24.04
 ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libgomp1 libssl3 libvulkan1 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --home-dir /var/lib/clusfer --create-home clusfer
 COPY ${TARGETARCH}/clusfer /usr/bin/clusfer
-ENV CLUSFER_LISTEN=0.0.0.0:8080
+ENV CLUSFER_LISTEN=0.0.0.0:8080 \
+    CLUSFER_DATA_DIR=/var/lib/clusfer
+USER clusfer
+WORKDIR /var/lib/clusfer
+VOLUME /var/lib/clusfer
 EXPOSE 8080
 ENTRYPOINT ["/usr/bin/clusfer"]
 CMD ["gateway"]

@@ -1,0 +1,85 @@
+# A whole cluster on one machine: NATS, a gateway and a CPU worker serving a small model.
+#
+#   docker compose -f deploy/docker/compose.yaml up
+#   curl http://localhost:8080/v1/chat/completions -H 'Authorization: Bearer dev-key' \
+#     -H 'Content-Type: application/json' \
+#     -d '{"model":"tiny","messages":[{"role":"user","content":"Say hi"}]}'
+#
+# The first start downloads llama.cpp and the model into the worker's volume; the model is
+# listed in /v1/models once it answers its health check. Set CLUSFER_IMAGE to pin a release
+# (ghcr.io/wankdanker/clusfer:0.2.0), or build from this checkout with `--build`.
+#
+# Workers on other machines join the same cluster with only CLUSFER_NATS_URL pointing here
+# (publish port 4222, and set a NATS user or token outside a test).
+
+x-clusfer: &clusfer
+  image: ${CLUSFER_IMAGE:-ghcr.io/wankdanker/clusfer:latest}
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile.local
+  restart: unless-stopped
+  depends_on:
+    nats:
+      condition: service_healthy
+
+services:
+  nats:
+    image: nats:2.11-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats:/data
+    ports:
+      - "4222:4222"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 2s
+      retries: 30
+
+  gateway:
+    <<: *clusfer
+    command: ["gateway"]
+    environment:
+      CLUSFER_NATS_URL: nats://nats:4222
+      CLUSFER_API_KEY: ${CLUSFER_API_KEY:-dev-key}
+    ports:
+      - "8080:8080"
+
+  worker:
+    <<: *clusfer
+    command: ["worker"]
+    hostname: worker-cpu
+    environment:
+      CLUSFER_NATS_URL: nats://nats:4222
+      CLUSFER_MODEL: ${CLUSFER_MODEL:-tiny=unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M}
+      CLUSFER_ACCEL: cpu
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - worker:/var/lib/clusfer
+
+  # An NVIDIA worker. Needs the NVIDIA Container Toolkit on the host; the worker installs vLLM
+  # with uv into its volume on first start (several GB). Start it with:
+  #   docker compose -f deploy/docker/compose.yaml --profile gpu up
+  worker-gpu:
+    <<: *clusfer
+    profiles: ["gpu"]
+    command: ["worker"]
+    hostname: worker-gpu
+    environment:
+      CLUSFER_NATS_URL: nats://nats:4222
+      CLUSFER_MODEL: ${CLUSFER_GPU_MODEL:-qwen=Qwen/Qwen3-0.6B}
+      HF_TOKEN: ${HF_TOKEN:-}
+    ipc: host
+    volumes:
+      - worker-gpu:/var/lib/clusfer
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, utility, compute, graphics]
+
+volumes:
+  nats:
+  worker:
+  worker-gpu:

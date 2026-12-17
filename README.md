@@ -25,8 +25,8 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
 ## Install
 
 Each [release](https://github.com/wankdanker/clusfer/releases) has one self-contained binary per
-platform, plus `.deb` and `.rpm` packages for Linux and a gateway image at
-`ghcr.io/wankdanker/clusfer`. The newest release's downloads:
+platform, plus `.deb` and `.rpm` packages for Linux and an image at `ghcr.io/wankdanker/clusfer`
+that runs the gateway or a worker. The newest release's downloads:
 
 | Platform | Download |
 |---|---|
@@ -37,9 +37,11 @@ platform, plus `.deb` and `.rpm` packages for Linux and a gateway image at
 | Windows x86_64 | [clusfer-x86_64-pc-windows-msvc.zip](https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-x86_64-pc-windows-msvc.zip) |
 | Debian, Ubuntu / Red Hat, Fedora | `.deb` and `.rpm` on the [release page](https://github.com/wankdanker/clusfer/releases/latest) |
 
+On Linux or macOS, this script picks the right download and installs it in `/usr/local/bin`
+(or `~/.local/bin`); `CLUSFER_VERSION=v0.2.0` pins a release:
+
 ```bash
-curl -fsSL https://github.com/wankdanker/clusfer/releases/latest/download/clusfer-x86_64-unknown-linux-musl.tar.gz | tar -xz
-sudo install clusfer-x86_64-unknown-linux-musl/clusfer /usr/local/bin/
+curl -fsSL https://raw.githubusercontent.com/wankdanker/clusfer/main/scripts/install.sh | sh
 ```
 
 The packages install `/usr/bin/clusfer`, a `clusfer` user (added to the `video` and `render`
@@ -81,6 +83,34 @@ curl http://<machine-A>:8080/v1/chat/completions -H 'Authorization: Bearer dev-k
 Start a second worker for `tiny` and requests spread over both. Stop one in the middle of a
 request and the request runs on the other. On an NVIDIA machine, `--model qwen=Qwen/Qwen3-8B`
 installs vLLM instead and runs one instance per GPU.
+
+### With Docker
+
+[`deploy/docker/compose.yaml`](deploy/docker/compose.yaml) runs NATS, a gateway and a CPU worker
+serving a small model on one machine:
+
+```bash
+docker compose -f deploy/docker/compose.yaml up
+```
+
+```bash
+curl http://localhost:8080/v1/chat/completions -H 'Authorization: Bearer dev-key' -H 'Content-Type: application/json' -d '{"model":"tiny","messages":[{"role":"user","content":"hi"}]}'
+```
+
+`--profile gpu` adds an NVIDIA worker (it needs the NVIDIA Container Toolkit). The image is the
+same for the gateway and workers: the command is `gateway` or `worker`, and the settings are the
+environment variables below. Engines and weights go in the volume at `/var/lib/clusfer`, so a
+restarted worker does not download them again. `--build` builds the image from the checkout
+instead of pulling it.
+
+### On RunPod and other GPU clouds
+
+A pod needs no inbound ports: the worker connects out to NATS. Use the
+`ghcr.io/wankdanker/clusfer` image with the command `worker`, or any image with CUDA (such as
+RunPod's PyTorch template) plus the install script above. Set `CLUSFER_NATS_URL` and the NATS
+credentials, `CLUSFER_MODEL`, `CLUSFER_REGION=runpod`, and `CLUSFER_DATA_DIR` on the network
+volume (e.g. `/workspace/clusfer`) so vLLM and the weights survive a pod restart. Running
+`clusfer worker --install-only` once on that volume makes later starts quick.
 
 ## Configuration
 
@@ -320,8 +350,9 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
    Still to do: a first vLLM run on an NVIDIA GPU, ROCm vLLM.
 2. ~~Lictor registration~~ (done): instances registered with hardware, slots, health and probed
    capabilities; `/v1/models` and `clusfer status` from the registry.
-3. Deploy kit: plain Kubernetes manifests (Kustomize, for Flux) for NATS and the gateway, a worker
-   image, an install script.
+3. ~~Deploy kit~~ (done): an image for the gateway and workers, a compose example, an install
+   script, `.deb`/`.rpm` packages and systemd units. Still to do: Kubernetes manifests (Kustomize,
+   for Flux) for NATS and the gateway.
 4. ~~Streamed replies, cancellation on disconnect, large bodies~~ (done).
 5. ~~Session affinity~~ (done): a conversation goes to the instance that holds its prompt in cache.
 6. ~~LoRA adapters~~ (done): each served under its own model name on the model's instances.
