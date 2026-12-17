@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "clusfer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-nats",
  "axum",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "clusfer-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-nats",
  "axum",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "clusfer-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-nats",
  "bytes",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "clusfer-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-nats",
  "axum",
