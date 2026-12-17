@@ -191,39 +191,51 @@ impl Announcer {
         Ok(Arc::new(Announcer { agent }))
     }
 
-    /// Register an instance now; once its engine is healthy, probe what it can do (endpoints,
-    /// features, context length) and register again with that. An `info` that already lists
-    /// its endpoints is not probed.
+    /// Register an instance now. Each time its engine turns healthy, register again: that
+    /// runs the registry's health check at once instead of at its next interval, so the
+    /// registry calls the instance passing as soon as it takes jobs (affinity pins only to
+    /// passing instances). The first time, also probe what it can do (endpoints, features,
+    /// context length) and register with that, unless `info` already lists its endpoints.
     pub async fn announce(self: &Arc<Self>, info: InstanceInfo, healthy: watch::Receiver<bool>) -> Result<(), String> {
         self.agent
             .register(info.registration())
             .await
             .map_err(|e| format!("registering {}: {e}", info.service_id()))?;
-        if info.endpoints.is_some() {
-            return Ok(()); // already known; nothing to probe
-        }
         let me = self.clone();
         tokio::spawn(async move {
             let mut healthy = healthy;
-            if healthy.wait_for(|h| *h).await.is_err() {
-                return;
-            }
-            let caps = caps::discover(&info.base_url, &info.model).await;
-            let info = InstanceInfo {
-                context_length: caps.context_length.or(info.context_length),
-                endpoints: Some(caps.endpoints),
-                features: Some(caps.features),
-                ..info
-            };
-            match me.agent.register(info.registration()).await {
-                Ok(_) => tracing::info!(
-                    instance = %info.service_id(),
-                    endpoints = ?info.endpoints.as_ref().map(|e| e.iter().cloned().collect::<Vec<_>>()),
-                    features = ?info.features.as_ref().map(|e| e.iter().cloned().collect::<Vec<_>>()),
-                    context_length = ?info.context_length,
-                    "capabilities recorded"
-                ),
-                Err(e) => tracing::warn!(instance = %info.service_id(), error = %e, "could not record capabilities"),
+            let mut info = info;
+            loop {
+                if healthy.wait_for(|h| *h).await.is_err() {
+                    return;
+                }
+                if let Err(e) = me.agent.register(info.registration()).await {
+                    tracing::debug!(instance = %info.service_id(), error = %e, "could not register again");
+                }
+                if info.endpoints.is_none() {
+                    let caps = caps::discover(&info.base_url, &info.model).await;
+                    info = InstanceInfo {
+                        context_length: caps.context_length.or(info.context_length),
+                        endpoints: Some(caps.endpoints),
+                        features: Some(caps.features),
+                        ..info
+                    };
+                    match me.agent.register(info.registration()).await {
+                        Ok(_) => tracing::info!(
+                            instance = %info.service_id(),
+                            endpoints = ?info.endpoints.as_ref().map(|e| e.iter().cloned().collect::<Vec<_>>()),
+                            features = ?info.features.as_ref().map(|e| e.iter().cloned().collect::<Vec<_>>()),
+                            context_length = ?info.context_length,
+                            "capabilities recorded"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(instance = %info.service_id(), error = %e, "could not record capabilities")
+                        }
+                    }
+                }
+                if healthy.wait_for(|h| !*h).await.is_err() {
+                    return;
+                }
             }
         });
         Ok(())
