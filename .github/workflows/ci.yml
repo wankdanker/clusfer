@@ -58,6 +58,33 @@ jobs:
           curl -sSfLo "$RUNNER_TEMP/openapi.yaml" https://raw.githubusercontent.com/openai/openai-openapi/master/openapi.yaml
           python3 scripts/check-openai-spec.py "$RUNNER_TEMP/openapi.yaml" "$RUNNER_TEMP"
 
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Install nats-server
+        run: ./scripts/install-nats-server.sh "$NATS_VERSION" "$RUNNER_TEMP/nats" >> "$GITHUB_PATH"
+      # Line coverage of the code (not the tests), the GPU-free suite: fails under 80%.
+      - name: Measure
+        run: |
+          cargo llvm-cov --workspace --locked --ignore-filename-regex '/tests/' --no-report
+          cargo llvm-cov report --ignore-filename-regex '/tests/' --summary-only | tee coverage.txt
+          cargo llvm-cov report --ignore-filename-regex '/tests/' --lcov --output-path lcov.info
+          { echo '### Line coverage'; echo '```'; cat coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --ignore-filename-regex '/tests/' --fail-under-lines 80 > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            coverage.txt
+            lcov.info
+
   e2e-llamacpp:
     name: End to end (llama.cpp on CPU)
     runs-on: ubuntu-latest

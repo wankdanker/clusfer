@@ -173,4 +173,125 @@ mod tests {
     fn hex_is_lowercase() {
         assert_eq!(hex(&[0x0a, 0xff]), "0aff");
     }
+
+    fn tar_gz(dir: &Path) -> Vec<u8> {
+        let src = dir.join("pkg");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(src.join("bin").join("tool"), "#!/bin/sh\n").unwrap();
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        tar.append_dir_all("pkg", &src).unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// Serves `files` by name; anything else is a 404. Counts requests.
+    async fn server(files: Vec<(&'static str, Vec<u8>)>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let files = std::sync::Arc::new(files);
+        let app = axum::Router::new().route(
+            "/{name}",
+            axum::routing::get(move |axum::extract::Path(name): axum::extract::Path<String>| {
+                let files = files.clone();
+                h.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match files.iter().find(|(n, _)| *n == name) {
+                        Some((_, b)) => Ok(b.clone()),
+                        None => Err(axum::http::StatusCode::NOT_FOUND),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, hits)
+    }
+
+    fn sha(b: &[u8]) -> String {
+        hex(&Sha256::digest(b))
+    }
+
+    #[tokio::test]
+    async fn downloads_check_their_checksum() {
+        crate::install_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"engine bytes".to_vec();
+        let (url, _) = server(vec![("e.bin", body.clone())]).await;
+        let dest = dir.path().join("e.bin");
+        download(&format!("{url}/e.bin"), &dest, &sha(&body)).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // An empty checksum skips the check.
+        download(&format!("{url}/e.bin"), &dir.path().join("f.bin"), "").await.unwrap();
+
+        let bad = dir.path().join("bad.bin");
+        let err = download(&format!("{url}/e.bin"), &bad, &"0".repeat(64)).await.unwrap_err();
+        assert!(err.contains("checksum mismatch") && err.contains(&sha(&body)), "{err}");
+        let err = download(&format!("{url}/missing"), &bad, "").await.unwrap_err();
+        assert!(err.contains("HTTP 404"), "{err}");
+        let err = download("http://127.0.0.1:9/x", &bad, "").await.unwrap_err();
+        assert!(err.starts_with("downloading http://127.0.0.1:9/x"), "{err}");
+        // Nothing half-written is left behind.
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn ensure_extracted_installs_once() {
+        crate::install_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = tar_gz(dir.path());
+        let digest: &'static str = Box::leak(sha(&archive).into_boxed_str());
+        let (url, hits) = server(vec![("pkg.tar.gz", archive)]).await;
+        let base: &'static str = Box::leak(url.into_boxed_str());
+        let asset = Asset { url_base: base, file: "pkg.tar.gz", sha256: digest };
+        let at = dir.path().join("engines").join("pkg-1");
+        assert_eq!(ensure_extracted(&asset, &at).await.unwrap(), at);
+        assert!(find_executable(&at, "tool").is_none(), "one level down only");
+        assert!(find_executable(&at.join("pkg"), "tool").is_some());
+        // Present already: no download.
+        ensure_extracted(&asset, &at).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A bad checksum installs nothing and leaves no temporary directory.
+        let wrong = Asset { sha256: "00", ..asset };
+        let other = dir.path().join("engines").join("pkg-2");
+        assert!(ensure_extracted(&wrong, &other).await.unwrap_err().contains("checksum mismatch"));
+        let names: Vec<String> = std::fs::read_dir(dir.path().join("engines"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["pkg-1"]);
+    }
+
+    #[tokio::test]
+    async fn extracts_zip_and_refuses_other_archives() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zip");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file("llama/llama-server.exe", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"MZ").unwrap();
+            zip.finish().unwrap();
+        }
+        let out = dir.path().join("out");
+        extract(&path, &out).await.unwrap();
+        assert!(out.join("llama/llama-server.exe").is_file());
+
+        let rar = dir.path().join("a.rar");
+        std::fs::write(&rar, "x").unwrap();
+        assert!(extract(&rar, &out).await.unwrap_err().contains("unknown archive type"));
+        let broken = dir.path().join("b.zip");
+        std::fs::write(&broken, "not a zip").unwrap();
+        assert!(extract(&broken, &out).await.unwrap_err().starts_with("extracting"));
+        assert!(extract(&dir.path().join("none.tar.gz"), &out).await.is_err());
+    }
+
+    #[test]
+    fn which_finds_programs_on_path() {
+        assert!(which("sh").is_some() || cfg!(windows));
+        assert!(which("surely-not-a-program-clusfer").is_none());
+    }
 }

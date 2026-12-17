@@ -995,3 +995,38 @@ async fn bodies_bigger_than_a_nats_message_go_through_the_object_store() {
     }
     assert_eq!(left, 0, "bodies were left in the object store");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cluster_recovers_when_nats_restarts() {
+    setup();
+    let Some(mut server) = nats() else { return };
+    let engine = stub(Mode::Ok, "a").await;
+    let _w = worker(&server.url(), "tiny", "host-a/tiny/0", &engine, 2, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), "tiny").await;
+    let gw = gateway(&server.url(), |c| c.request_timeout = Duration::from_secs(5)).await;
+    wait_for_model(&gw, "tiny").await;
+    assert_eq!(chat(&gw, "tiny", Some(KEY)).await.0, 200);
+
+    // While the broker is down, a request fails instead of hanging.
+    server.stop();
+    let started = Instant::now();
+    let (status, _, body) = chat(&gw, "tiny", Some(KEY)).await;
+    assert!(status >= 500, "{status} {body}");
+    assert!(started.elapsed() < Duration::from_secs(15), "took {:?}", started.elapsed());
+
+    // Same port, same data: gateway and worker reconnect on their own and work resumes.
+    server.restart();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, _, body) = chat(&gw, "tiny", Some(KEY)).await;
+        if status == 200 {
+            assert_eq!(body["served_by"], "a");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no answer after the restart: {status} {body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for _ in 0..3 {
+        assert_eq!(chat(&gw, "tiny", Some(KEY)).await.0, 200);
+    }
+}

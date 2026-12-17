@@ -66,18 +66,24 @@ pub async fn ensure(hw: &Hardware, settings: &Settings) -> Result<PathBuf, Strin
         return Ok(bin);
     }
     let uv = uv(settings).await?;
+    install_venv(&uv, &venv, settings).await
+}
+
+/// Install vLLM into `venv` with `uv`, returning its `vllm`.
+async fn install_venv(uv: &Path, venv: &Path, settings: &Settings) -> Result<PathBuf, String> {
+    let bin = venv.join("bin").join("vllm");
     tracing::info!(version = VERSION, dir = %venv.display(), "installing vLLM (several GB; once per data directory)");
-    let _ = tokio::fs::remove_dir_all(&venv).await;
+    let _ = tokio::fs::remove_dir_all(venv).await;
     let env = [
         ("UV_PYTHON_INSTALL_DIR", settings.engines_dir().join("python")),
         ("UV_CACHE_DIR", settings.data_dir.join("cache").join("uv")),
     ];
     let venv_s = venv.display().to_string();
-    run(&uv, &["venv", "--python", PYTHON, &venv_s], &env).await?;
+    run(uv, &["venv", "--python", PYTHON, &venv_s], &env).await?;
     let python = venv.join("bin").join("python").display().to_string();
     let pkg = format!("vllm=={VERSION}");
     // --torch-backend auto picks the PyTorch build for the installed NVIDIA driver.
-    run(&uv, &["pip", "install", "--python", &python, &pkg, "--torch-backend", "auto"], &env).await?;
+    run(uv, &["pip", "install", "--python", &python, &pkg, "--torch-backend", "auto"], &env).await?;
     if !bin.is_file() {
         return Err(format!("vLLM install finished but {} is missing", bin.display()));
     }
@@ -183,14 +189,113 @@ mod tests {
     use crate::hw::Gpu;
     use crate::spec::parse;
 
-    #[test]
-    fn serve_command() {
-        let hw = Hardware {
-            accel: Accel::Cuda,
-            gpus: (0..4).map(|i| Gpu { index: i, name: "L40S".into(), mem_mib: 46068 }).collect(),
+    fn gpus(accel: Accel, n: usize) -> Hardware {
+        Hardware {
+            accel,
+            gpus: (0..n).map(|i| Gpu { index: i, name: "L40S".into(), mem_mib: 46068 }).collect(),
             cpus: 32,
             mem_mib: 262144,
-        };
+        }
+    }
+
+    fn settings_in(dir: &Path) -> Settings {
+        Settings {
+            data_dir: dir.to_path_buf(),
+            hf_home: dir.join("hf"),
+            llama_server: None,
+            vllm: None,
+            worker_name: "w".into(),
+        }
+    }
+
+    /// A fake `uv`: `venv` makes `bin/python`; `pip install` makes `bin/vllm` unless
+    /// `make_vllm` is false; exits with `code`.
+    #[cfg(unix)]
+    fn fake_uv(dir: &Path, make_vllm: bool, code: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(format!("uv-{make_vllm}-{code}"));
+        let touch = if make_vllm { r#"touch "$(dirname "$4")/vllm""# } else { "true" };
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"uv $*\"\necho \"cache $UV_CACHE_DIR\" >&2\n\
+                 case \"$1\" in venv) mkdir -p \"$4/bin\" && touch \"$4/bin/python\";; pip) {touch};; esac\nexit {code}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installs_into_a_venv_with_uv() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_in(dir.path());
+        let venv = dir.path().join("engines").join("vllm-test");
+        let bin = install_venv(&fake_uv(dir.path(), true, 0), &venv, &settings).await.unwrap();
+        assert_eq!(bin, venv.join("bin").join("vllm"));
+        assert_eq!(std::fs::read_to_string(venv.join(COMPLETE)).unwrap(), VERSION);
+
+        // A failed step, or a "successful" install with no vllm in it, is an error and
+        // leaves no completion marker.
+        let err = install_venv(&fake_uv(dir.path(), true, 3), &venv, &settings).await.unwrap_err();
+        assert!(err.contains("venv --python 3.12") && err.contains("failed"), "{err}");
+        assert!(!venv.join(COMPLETE).exists());
+        let err = install_venv(&fake_uv(dir.path(), false, 0), &venv, &settings).await.unwrap_err();
+        assert!(err.contains("is missing"), "{err}");
+        let err = install_venv(&dir.path().join("no-uv"), &venv, &settings).await.unwrap_err();
+        assert!(err.contains("no-uv"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn finds_vllm() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings_in(dir.path());
+        // --vllm names the program.
+        let given = dir.path().join("my-vllm");
+        std::fs::write(&given, "").unwrap();
+        settings.vllm = Some(given.clone());
+        assert_eq!(ensure(&gpus(Accel::Rocm, 1), &settings).await.unwrap(), given);
+        settings.vllm = Some(dir.path().join("nope"));
+        assert!(ensure(&gpus(Accel::Cuda, 1), &settings).await.unwrap_err().contains("vllm not found at"));
+        settings.vllm = None;
+        if install::which("vllm").is_some() {
+            return; // the rest is about machines without vllm on PATH
+        }
+        // Only NVIDIA on Linux gets a managed install.
+        let err = ensure(&gpus(Accel::Rocm, 1), &settings).await.unwrap_err();
+        assert!(err.contains("NVIDIA GPUs only"), "{err}");
+        assert!(ensure(&gpus(Accel::Cpu, 0), &settings).await.is_err());
+        // A finished managed install is reused without running uv.
+        if std::env::consts::OS == "linux" {
+            let venv = settings.engines_dir().join(format!("vllm-{VERSION}"));
+            std::fs::create_dir_all(venv.join("bin")).unwrap();
+            std::fs::write(venv.join("bin").join("vllm"), "").unwrap();
+            std::fs::write(venv.join(COMPLETE), VERSION).unwrap();
+            assert_eq!(ensure(&gpus(Accel::Cuda, 1), &settings).await.unwrap(), venv.join("bin").join("vllm"));
+        }
+    }
+
+    #[test]
+    fn rocm_devices_and_errors() {
+        let hw = gpus(Accel::Rocm, 2);
+        let settings = settings_in(Path::new("/d"));
+        let spec = parse("q=Qwen/Qwen3-8B,engine=vllm").unwrap();
+        let plans = plan(std::slice::from_ref(&spec), &hw).unwrap();
+        let c = command(&spec, &plans[1], &hw, Path::new("vllm"), 8100, &settings).unwrap();
+        assert!(c.env.iter().any(|(k, v)| k == "HIP_VISIBLE_DEVICES" && v == "1"), "{:?}", c.env);
+        assert!(c.env.contains(&("HF_HOME".into(), "/d/hf".into())));
+        let mut nosource = spec.clone();
+        nosource.source = None;
+        assert!(
+            command(&nosource, &plans[0], &hw, Path::new("vllm"), 8100, &settings).unwrap_err().contains("no source")
+        );
+    }
+
+    #[test]
+    fn serve_command() {
+        let hw = gpus(Accel::Cuda, 4);
         let settings = Settings {
             data_dir: "/d".into(),
             hf_home: "/d/hf".into(),

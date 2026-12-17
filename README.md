@@ -138,8 +138,8 @@ API keys, HTTPS and metrics, with a checklist.
 ## Configuration
 
 Every option is also an environment variable (shown in `--help` as the variable name) and can be
-set in a `--config` file of `option = value` lines. Flags win over the environment, which wins
-over the file.
+set in a `--config` file of `option = value` lines. Flags win over the file, which wins over the
+environment (the CLYOPS rule).
 
 | Variable | Used by | |
 |---|---|---|

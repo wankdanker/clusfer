@@ -93,7 +93,7 @@ pub fn safetensors_files(files: &[RepoFile]) -> Vec<&RepoFile> {
 }
 
 /// Size in bytes of what `source` loads on `kind`, if it can be found.
-async fn weights_size(source: &str, kind: Kind) -> Option<u64> {
+async fn weights_size(endpoint: &str, source: &str, kind: Kind) -> Option<u64> {
     let path = std::path::Path::new(source);
     if path.is_file() {
         return std::fs::metadata(path).ok().map(|m| m.len());
@@ -108,7 +108,7 @@ async fn weights_size(source: &str, kind: Kind) -> Option<u64> {
     if repo.split('/').count() != 2 {
         return None;
     }
-    let files = list(repo).await?;
+    let files = list(endpoint, repo).await?;
     let chosen = match kind {
         Kind::LlamaCpp => gguf_files(&files, quant.unwrap_or(DEFAULT_QUANT)),
         _ => safetensors_files(&files),
@@ -117,9 +117,8 @@ async fn weights_size(source: &str, kind: Kind) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// A Hugging Face repo's files (`HF_ENDPOINT` for a mirror, `HF_TOKEN` for gated repos).
-async fn list(repo: &str) -> Option<Vec<RepoFile>> {
-    let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
+/// A Hugging Face repo's files from `endpoint` (`HF_TOKEN` for gated repos).
+async fn list(endpoint: &str, repo: &str) -> Option<Vec<RepoFile>> {
     let url = format!("{}/api/models/{repo}/tree/main?recursive=true", endpoint.trim_end_matches('/'));
     let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().ok()?;
     let mut req = client.get(&url);
@@ -141,15 +140,22 @@ async fn list(repo: &str) -> Option<Vec<RepoFile>> {
     }
 }
 
-/// Check every planned instance. Errors name each instance that cannot fit.
+/// Check every planned instance. Errors name each instance that cannot fit. File listings
+/// come from Hugging Face, or the mirror in `HF_ENDPOINT`.
 pub async fn check(specs: &[ModelSpec], plans: &[Plan], hw: &Hardware) -> Result<(), String> {
+    let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
+    check_at(&endpoint, specs, plans, hw).await
+}
+
+/// [`check`] with file listings from `endpoint`.
+pub async fn check_at(endpoint: &str, specs: &[ModelSpec], plans: &[Plan], hw: &Hardware) -> Result<(), String> {
     let mut sizes = std::collections::HashMap::new();
     let mut errors = Vec::new();
     for p in plans.iter().filter(|p| p.kind != Kind::External) {
         let Some(source) = specs[p.spec].source.as_deref() else { continue };
         let key = (source.to_string(), p.kind == Kind::LlamaCpp);
         if !sizes.contains_key(&key) {
-            sizes.insert(key.clone(), weights_size(source, p.kind).await);
+            sizes.insert(key.clone(), weights_size(endpoint, source, p.kind).await);
         }
         let Some(weights) = sizes[&key] else {
             tracing::info!(instance = %p.label(), %source, "weights size unknown; not checking the fit");
@@ -220,5 +226,80 @@ mod tests {
         let err = verdict("m/0", 30 * gib, 24576, true).unwrap_err();
         assert!(err.contains("30.0 GiB") && err.contains("24.0 GiB"), "{err}");
         assert!(verdict("m/0", 30 * gib, 24576, false).unwrap().unwrap().contains("page from disk"));
+    }
+
+    /// A Hugging Face stand-in: listings for two repos, 404 for the rest.
+    async fn hub() -> String {
+        use axum::routing::get;
+        let gib = 1024 * MIB;
+        let listing = move |axum::extract::Path((org, name)): axum::extract::Path<(String, String)>| async move {
+            let files = match (org.as_str(), name.as_str()) {
+                ("org", "big-GGUF") => serde_json::json!([
+                    {"type": "file", "path": "big-Q4_K_M.gguf", "size": 30 * gib},
+                    {"type": "file", "path": "big-Q2_K.gguf", "size": 8 * gib},
+                    {"type": "directory", "path": "sub"}
+                ]),
+                ("org", "dense") => serde_json::json!([
+                    {"type": "file", "path": "model-00001-of-00002.safetensors", "size": 20 * gib},
+                    {"type": "file", "path": "model-00002-of-00002.safetensors", "size": 20 * gib}
+                ]),
+                _ => return Err(axum::http::StatusCode::NOT_FOUND),
+            };
+            Ok(axum::Json(files))
+        };
+        let app = axum::Router::new().route("/api/models/{org}/{name}/tree/main", get(listing));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn checks_against_the_hub_listing() {
+        crate::install_crypto();
+        let hub = hub().await;
+        let hw = Hardware {
+            accel: Accel::Cuda,
+            gpus: (0..2).map(|i| Gpu { index: i, name: "g".into(), mem_mib: 24576 }).collect(),
+            cpus: 8,
+            mem_mib: 65536,
+        };
+        let run = |models: &'static [&'static str]| {
+            let hub = hub.clone();
+            let hw = hw.clone();
+            async move {
+                let specs: Vec<ModelSpec> = models.iter().map(|m| crate::spec::parse(m).unwrap()).collect();
+                let plans = crate::engine::plan(&specs, &hw)?;
+                check_at(&hub, &specs, &plans, &hw).await
+            }
+        };
+        // 30 GiB of Q4_K_M on one 24 GiB GPU: an error naming the instance.
+        let err = run(&["big=org/big-GGUF:Q4_K_M,gpus=0"]).await.unwrap_err();
+        assert!(err.starts_with("big/0: the weights are 30.0 GiB"), "{err}");
+        // The default quant is Q4_K_M; a smaller quant fits.
+        assert!(run(&["big=org/big-GGUF,gpus=0"]).await.is_err());
+        run(&["big=org/big-GGUF:Q2_K,gpus=0"]).await.unwrap();
+        // 40 GiB of safetensors with tp=2 at 0.9 of 2 x 24 GiB: fits, barely (a warning).
+        run(&["dense=org/dense,engine=vllm,tp=2"]).await.unwrap();
+        let err = run(&["dense=org/dense,engine=vllm,tp=1"]).await.unwrap_err();
+        assert!(err.contains("dense/0") && err.contains("dense/1"), "every instance is named: {err}");
+        // Unknown repos, URLs and external engines are not checked.
+        run(&["m=org/missing-GGUF:Q4_K_M"]).await.unwrap();
+        run(&["m=https://example.com/m.gguf"]).await.unwrap();
+        run(&["m,engine=external,url=http://127.0.0.1:9,slots=1"]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_files_are_measured() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.gguf");
+        std::fs::write(&file, vec![0u8; 4096]).unwrap();
+        let src = file.display().to_string();
+        assert_eq!(weights_size("http://127.0.0.1:9", &src, Kind::LlamaCpp).await, Some(4096));
+        assert_eq!(weights_size("http://127.0.0.1:9", &dir.path().display().to_string(), Kind::Vllm).await, None);
+        assert_eq!(weights_size("http://127.0.0.1:9", "not-a-repo", Kind::Vllm).await, None);
+        // An unreachable hub skips the check.
+        crate::install_crypto();
+        assert_eq!(weights_size("http://127.0.0.1:9", "org/repo", Kind::Vllm).await, None);
     }
 }

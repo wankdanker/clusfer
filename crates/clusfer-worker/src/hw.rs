@@ -4,7 +4,7 @@
 //! needed), Apple Silicon from the target, and everything else is CPU.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// The kind of accelerator engines run on.
@@ -82,14 +82,32 @@ impl Hardware {
     }
 }
 
+/// Where detection looks: the `nvidia-smi` program and the sysfs `drm` directory.
+#[derive(Debug, Clone)]
+pub struct Sources {
+    pub nvidia_smi: PathBuf,
+    pub drm: PathBuf,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Sources { nvidia_smi: "nvidia-smi".into(), drm: "/sys/class/drm".into() }
+    }
+}
+
 /// Detect the hardware. `force` (from `--accel`) skips detection of the accelerator kind
 /// but still lists that kind's GPUs.
 pub fn detect(force: Option<Accel>) -> Hardware {
+    detect_from(force, &Sources::default())
+}
+
+/// [`detect`], looking in `sources`.
+pub fn detect_from(force: Option<Accel>, sources: &Sources) -> Hardware {
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mem_mib = system_mem_mib();
     let cpu = Hardware { accel: Accel::Cpu, gpus: Vec::new(), cpus, mem_mib };
-    let nvidia = || nvidia_gpus().filter(|g| !g.is_empty());
-    let amd = || Some(amd_gpus(Path::new("/sys/class/drm"))).filter(|g| !g.is_empty());
+    let nvidia = || nvidia_gpus(&sources.nvidia_smi).filter(|g| !g.is_empty());
+    let amd = || Some(amd_gpus(&sources.drm)).filter(|g| !g.is_empty());
     let found = match force {
         Some(Accel::Cpu) => return cpu,
         Some(Accel::Cuda) => nvidia().map(|g| (Accel::Cuda, g)),
@@ -111,8 +129,8 @@ pub fn detect(force: Option<Accel>) -> Hardware {
     }
 }
 
-fn nvidia_gpus() -> Option<Vec<Gpu>> {
-    let out = std::process::Command::new("nvidia-smi")
+fn nvidia_gpus(program: &Path) -> Option<Vec<Gpu>> {
+    let out = std::process::Command::new(program)
         .args(["--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"])
         .output()
         .ok()?;
@@ -239,6 +257,90 @@ mod tests {
         assert_eq!(gpus[0], Gpu { index: 0, name: "AMD GPU 0x744c".into(), mem_mib: 24 * 1024 });
         assert_eq!(gpus[1].name, "AMD Instinct MI300X");
         assert_eq!(gpus[1].index, 1);
+    }
+
+    /// A fake `nvidia-smi` that prints `stdout` and exits with `code`.
+    #[cfg(unix)]
+    fn fake_smi(dir: &Path, stdout: &str, code: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(format!("nvidia-smi-{code}-{}", stdout.len()));
+        std::fs::write(&p, format!("#!/bin/sh\nprintf '%s' '{stdout}'\necho 'driver says no' >&2\nexit {code}\n"))
+            .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn amd_card(drm: &Path) {
+        let dev = drm.join("card0").join("device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x1002").unwrap();
+        std::fs::write(dev.join("mem_info_vram_total"), (48u64 << 30).to_string()).unwrap();
+        std::fs::write(dev.join("product_name"), "").unwrap(); // empty: falls back to "AMD GPU"
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detection_order_and_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = dir.path().join("no-drm");
+        let drm = dir.path().join("drm");
+        amd_card(&drm);
+        let src = |smi: PathBuf, drm: &Path| Sources { nvidia_smi: smi, drm: drm.to_path_buf() };
+        let two = fake_smi(dir.path(), "0, NVIDIA H100, 81559\n1, NVIDIA H100, 81559\n", 0);
+
+        // NVIDIA wins over AMD.
+        let hw = detect_from(None, &src(two.clone(), &drm));
+        assert_eq!(hw.accel, Accel::Cuda);
+        assert_eq!(hw.gpu_indices(), vec![0, 1]);
+        assert!(hw.summary().contains("GPUs [0: NVIDIA H100 (79 GiB), 1: NVIDIA H100 (79 GiB)]"), "{}", hw.summary());
+
+        // No driver (nvidia-smi fails or is missing), or output with no GPU in it: AMD next.
+        for smi in [
+            fake_smi(dir.path(), "", 9),
+            dir.path().join("missing"),
+            fake_smi(dir.path(), "No devices were found", 0),
+            fake_smi(dir.path(), "zero, H100, lots", 0),
+        ] {
+            let hw = detect_from(None, &src(smi.clone(), &drm));
+            assert_eq!(hw.accel, Accel::Rocm, "{}", smi.display());
+            assert_eq!(hw.gpus, vec![Gpu { index: 0, name: "AMD GPU".into(), mem_mib: 48 * 1024 }]);
+        }
+
+        // Nothing at all: the CPU (or Apple Silicon on a Mac).
+        let hw = detect_from(None, &src(dir.path().join("missing"), &none));
+        assert_eq!(
+            hw.accel,
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Accel::Metal } else { Accel::Cpu }
+        );
+
+        // Forced kinds look only for that kind, and fall back to the CPU when it isn't there.
+        assert_eq!(detect_from(Some(Accel::Rocm), &src(two.clone(), &drm)).accel, Accel::Rocm);
+        assert_eq!(detect_from(Some(Accel::Cuda), &src(two.clone(), &none)).accel, Accel::Cuda);
+        assert_eq!(detect_from(Some(Accel::Cuda), &src(dir.path().join("missing"), &drm)).accel, Accel::Cpu);
+        assert_eq!(detect_from(Some(Accel::Rocm), &src(two.clone(), &none)).accel, Accel::Cpu);
+        assert_eq!(detect_from(Some(Accel::Cpu), &src(two, &drm)).accel, Accel::Cpu);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(detect_from(Some(Accel::Metal), &Sources::default()).accel, Accel::Cpu);
+        }
+    }
+
+    #[test]
+    fn accel_names() {
+        for (s, a) in [("cuda", Accel::Cuda), ("nvidia", Accel::Cuda), ("amd", Accel::Rocm), ("metal", Accel::Metal)] {
+            assert_eq!(s.parse::<Accel>().unwrap(), a);
+        }
+        for a in [Accel::Cuda, Accel::Rocm, Accel::Metal, Accel::Cpu] {
+            assert_eq!(a.to_string().parse::<Accel>().unwrap(), a);
+            assert_eq!(a.is_gpu(), a != Accel::Cpu);
+        }
+        assert!("tpu".parse::<Accel>().unwrap_err().contains("unknown accelerator 'tpu'"));
+        let hw = Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 4, mem_mib: 8192 };
+        assert_eq!(hw.summary(), "cpu (4 CPUs, 8 GiB RAM)");
+    }
+
+    #[test]
+    fn amd_without_drm() {
+        assert!(amd_gpus(Path::new("/nonexistent/drm")).is_empty());
     }
 
     #[test]

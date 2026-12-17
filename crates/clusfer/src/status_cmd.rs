@@ -140,3 +140,92 @@ fn table(rows: &[Vec<String>]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lictor_types::HealthStatus;
+    use std::time::Duration;
+
+    fn inst(worker: &str, model: &str, status: HealthStatus, extra: &[(&str, &str)]) -> ServiceInstance {
+        let metadata: BTreeMap<String, String> = [
+            (meta::MODEL, model),
+            (meta::WORKER, worker),
+            (meta::ENGINE, "llamacpp"),
+            (meta::ACCEL, "cuda"),
+            (meta::SLOTS, "4"),
+            (meta::SOURCE, ""),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        ServiceInstance {
+            namespace: "clusfer".into(),
+            region: "eu".into(),
+            service_id: worker.replace('/', "-"),
+            service_name: registry::SERVICE.into(),
+            address: "127.0.0.1".into(),
+            port: 1,
+            protocol: "http".into(),
+            tags: vec![registry::model_tag(model)],
+            metadata,
+            status,
+            checks: vec![],
+            node_id: "n1".into(),
+            node_hostname: "gpu-box".into(),
+            node_addresses: vec![],
+            node_metadata: BTreeMap::new(),
+            generation: "g".into(),
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn nothing_registered() {
+        assert_eq!(render(&BTreeMap::new(), &BTreeMap::new(), &[]), "No workers are registered.\n");
+    }
+
+    #[test]
+    fn tables() {
+        let instances = vec![
+            inst(
+                "gpu-box/qwen/0",
+                "qwen",
+                HealthStatus::Passing,
+                &[
+                    (meta::GPUS, "0,1"),
+                    (meta::GPU_NAME, "H100"),
+                    (meta::CONTEXT_LENGTH, "32768"),
+                    (meta::ENDPOINTS, "chat,completions"),
+                    (meta::FEATURES, ""),
+                    (meta::SOURCE, "Qwen/Qwen3-32B"),
+                ],
+            ),
+            inst("gpu-box/tiny/0", "tiny", HealthStatus::Critical, &[(meta::GPUS, "")]),
+        ];
+        let models = registry::summarize(&instances);
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "qwen".to_string(),
+            QueueInfo { exists: true, waiting: 3, running: 2, oldest_age: Duration::from_secs(12) },
+        );
+        let out = render(&models, &queues, &instances);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 7, "{out}");
+        assert!(lines[0].starts_with("MODEL  HEALTHY  SLOTS  CONTEXT  WAITING  RUNNING  OLDEST  ENDPOINTS"), "{out}");
+        let qwen: Vec<&str> = lines[1].split_whitespace().collect();
+        assert_eq!(qwen, ["qwen", "1/1", "4", "32768", "3", "2", "12s", "chat,completions", "-"]);
+        let tiny: Vec<&str> = lines[2].split_whitespace().collect();
+        assert_eq!(tiny[..7], ["tiny", "0/1", "0", "?", "0", "0", "-"]);
+        assert_eq!(tiny[7..], ["?", "?"], "unprobed endpoints and features show '?'");
+        assert_eq!(lines[3], "");
+        assert!(lines[5].contains("gpu-box/qwen/0") && lines[5].contains("0,1 (H100)") && lines[5].contains("eu"));
+        let t: Vec<&str> = lines[6].split_whitespace().collect();
+        assert_eq!(t, ["gpu-box/tiny/0", "critical", "-", "llamacpp", "cuda", "-", "4", "gpu-box", "eu"]);
+
+        let j = instance_json(&instances[0]);
+        assert_eq!(j["status"], "passing");
+        assert_eq!(j["metadata"]["gpu_name"], "H100");
+    }
+}
