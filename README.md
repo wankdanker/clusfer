@@ -60,6 +60,12 @@ sudo systemctl enable --now clusfer-worker       # or clusfer-gateway, with /etc
 
 ## Try it
 
+> [!WARNING]
+> This quick start, and the compose example below, are for a laptop or a trusted network:
+> NATS has no authentication or TLS, and the API key is fixed. Anyone who can reach NATS can
+> read every prompt and answer. For anything else, follow [docs/security.md](docs/security.md)
+> and start from [deploy/docker/production/](deploy/docker/production/).
+
 On a machine with no GPU at all. You need `nats-server` with JetStream; the worker installs
 llama.cpp and downloads the model by itself.
 
@@ -102,7 +108,11 @@ docker compose -f deploy/docker/compose.yaml up
 curl http://localhost:8080/v1/chat/completions -H 'Authorization: Bearer dev-key' -H 'Content-Type: application/json' -d '{"model":"tiny","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-`--profile gpu` adds an NVIDIA worker (it needs the NVIDIA Container Toolkit). The image is the
+`--profile gpu` adds an NVIDIA worker (it needs the NVIDIA Container Toolkit). For a
+hardened setup (NATS with TLS and a user per role, HTTPS through Caddy, a keys file, internal
+metrics), use [`deploy/docker/production/compose.yaml`](deploy/docker/production/compose.yaml)
+instead; [docs/security.md](docs/security.md) explains it, including why workers must be
+trusted machines. The image is the
 same for the gateway and workers: the command is `gateway` or `worker`, and the settings are the
 environment variables below. Engines and weights go in the volume at `/var/lib/clusfer`, so a
 restarted worker does not download them again. `--build` builds the image from the checkout
@@ -116,6 +126,14 @@ RunPod's PyTorch template) plus the install script above. Set `CLUSFER_NATS_URL`
 credentials, `CLUSFER_MODEL`, `CLUSFER_REGION=runpod`, and `CLUSFER_DATA_DIR` on the network
 volume (e.g. `/workspace/clusfer`) so vLLM and the weights survive a pod restart. Running
 `clusfer worker --install-only` once on that volume makes later starts quick.
+
+## Security
+
+Workers see the prompts and answers of the models they serve, and NATS carries all of them, so
+in production NATS needs authentication, TLS and per-role permissions, workers must run on
+machines you trust, and the gateway belongs behind HTTPS. [docs/security.md](docs/security.md)
+covers the trust model, NATS (users, mutual TLS, a tested permissions file), network layout,
+API keys, HTTPS and metrics, with a checklist.
 
 ## Configuration
 
@@ -408,8 +426,11 @@ What is left, roughly in order:
    has not served a request on real hardware), then ROCm vLLM on AMD.
 2. **Kubernetes manifests:** NATS and the gateway as plain Kustomize manifests for Flux GitOps,
    with NATS accounts for gateways, workers and Lictor.
-3. **Pilot:** replay recorded traffic at 8 to 64 slots per model, kill workers and a NATS node
-   under load, and compare answer quality with a hosted provider.
+3. **Load and resilience:** replay recorded traffic at 8 to 64 slots per model, measure
+   throughput and latency, kill workers and a NATS node under load, and compare answer quality
+   with a hosted provider.
+4. **Per-key limits:** quotas and concurrency limits per API key, before shared or commercial
+   workloads use one gateway.
 
 ## License
 

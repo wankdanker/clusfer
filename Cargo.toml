@@ -18,10 +18,10 @@ clusfer-worker = { path = "crates/clusfer-worker" }
 clusfer-gateway = { path = "crates/clusfer-gateway" }
 
 # Lictor, embedded as a library over clusfer's own NATS connection.
-lictor-core = { git = "https://github.com/wankdanker/lictor", rev = "e4ce726d509bdd0b2e67352fc10f7d56917c0fad" }
-lictor-store = { git = "https://github.com/wankdanker/lictor", rev = "e4ce726d509bdd0b2e67352fc10f7d56917c0fad" }
-lictor-store-nats = { git = "https://github.com/wankdanker/lictor", rev = "e4ce726d509bdd0b2e67352fc10f7d56917c0fad", features = ["clyops"] }
-lictor-types = { git = "https://github.com/wankdanker/lictor", rev = "e4ce726d509bdd0b2e67352fc10f7d56917c0fad" }
+lictor-core = { git = "https://github.com/wankdanker/lictor", rev = "703f9b6c26f20305bb59524e04ad148b08a627fc" }
+lictor-store = { git = "https://github.com/wankdanker/lictor", rev = "703f9b6c26f20305bb59524e04ad148b08a627fc" }
+lictor-store-nats = { git = "https://github.com/wankdanker/lictor", rev = "703f9b6c26f20305bb59524e04ad148b08a627fc", features = ["clyops"] }
+lictor-types = { git = "https://github.com/wankdanker/lictor", rev = "703f9b6c26f20305bb59524e04ad148b08a627fc" }
 clyops = { git = "https://github.com/wankdanker/clyops", tag = "v0.13.1" }
 
 # Same versions as Lictor's workspace, so they unify.

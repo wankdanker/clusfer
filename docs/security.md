@@ -1,0 +1,145 @@
+# Running clusfer securely
+
+The quick start (`nats-server -js`, `CLUSFER_API_KEY=dev-key`, the `deploy/docker/compose.yaml`
+example) has no NATS authentication, no TLS and a fixed API key. That is fine on a laptop or a
+trusted lab network and nowhere else. This guide covers what changes for production. Nothing in
+it changes the quick start: every hardening step is a setting or a config file.
+
+[`deploy/docker/production/`](../deploy/docker/production/) puts it all together: NATS with
+TLS and a user per role, the gateway behind Caddy for HTTPS, API keys from a file, and metrics
+on an internal port with a token.
+
+## Trust model
+
+Know who sees what before deciding what to lock down.
+
+| Part | Sees | Can do |
+|---|---|---|
+| Gateway | Every request and answer, API key hashes | Enqueue and cancel jobs, read the registry |
+| NATS | Every request and answer (in memory, and on disk for queued jobs and large bodies) | Everything; it is the cluster's core |
+| A worker | Every request and answer of the models it pulls, and large bodies in the object store | Answer jobs (correctly or not), register instances, read queued jobs of any model |
+| An engine | The requests its worker gives it | Whatever the engine software does; it runs with the worker's rights |
+| A client | Its own requests and answers | Spend capacity under its API key |
+
+**Workers must be trusted.** A worker reads prompts in plain text, because the engine needs
+them, and the answer it returns is taken as the model's answer. A worker could log prompts,
+return wrong answers, or register instances that attract traffic. NATS permissions (below)
+keep workers from enqueuing or cancelling jobs and from touching other streams, but within the
+queue a worker user can pull any model's jobs. So:
+
+- Run workers only on machines you control or rent with that trust (your VMs, your RunPod
+  account), never on a volunteer's machine.
+- If some workers are less trusted than others, give them their own NATS user whose consumer
+  permissions name only their models (`$JS.API.CONSUMER.CREATE.JOBS.w-<model>.>` and
+  `$JS.API.CONSUMER.MSG.NEXT.JOBS.w-<model>`, plus the same for each instance's pinned consumer
+  `p-<model>-<pin>`, listed one by one since NATS wildcards match whole tokens), or a separate
+  cluster.
+- Workers download and run software: llama.cpp release builds and uv (both pinned and checked
+  against SHA-256 sums), vLLM from PyPI (pinned version), and model weights from Hugging Face.
+  Use `CLUSFER_LLAMA_SERVER` / `CLUSFER_VLLM` to run builds you vetted, and pre-bake images with
+  `--install-only`. Engines bind to `127.0.0.1` only.
+
+## NATS
+
+NATS carries every prompt and answer, so it is the first thing to lock down.
+
+**Authentication.** Give each role its own user: gateways, workers, and an observer for
+`clusfer status` and dashboards. [`nats.conf`](../deploy/docker/production/nats.conf) uses
+passwords from environment variables. NKeys or JWT creds files are stronger (nothing secret is
+sent to the server); clusfer accepts all of them:
+
+| Setting | |
+|---|---|
+| `CLUSFER_NATS_USER`, `CLUSFER_NATS_PASSWORD` | User and password |
+| `CLUSFER_NATS_TOKEN` | Token |
+| `CLUSFER_NATS_NKEY` | NKey seed file |
+| `CLUSFER_NATS_CREDS` | JWT creds file (operator mode) |
+
+**TLS.** Turn on the `tls` block and connect with `tls://`. Clients check the server against
+`CLUSFER_NATS_TLS_CA` (or the system roots). The server certificate must name the host the
+clients dial (`nats` inside the compose network, the public name for remote workers). For
+**mutual TLS**, set `verify: true` in the server's `tls` block and give each client
+`CLUSFER_NATS_TLS_CERT` and `CLUSFER_NATS_TLS_KEY`; a client without a certificate signed by
+the CA is refused at the handshake. A test CA, for trying it out:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=clusfer-ca -keyout ca.key -out ca.crt
+openssl req -newkey rsa:2048 -nodes -subj /CN=nats -keyout server.key -out server.csr
+printf 'subjectAltName=DNS:nats,DNS:nats.example.com\n' > san.ext
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -extfile san.ext -out server.crt
+```
+
+**Permissions.** `nats.conf` lets each user publish only to the subjects it uses, and lists
+JetStream's API stream by stream (`JOBS`, the object store `OBJ_bodies`, the registry's
+`KV_LICTOR_*` buckets), so no clusfer user can create, change or delete any other stream:
+
+| User | Publishes | Subscribes |
+|---|---|---|
+| `gateway` | `jobs.>`, `cancel.>`, and the JetStream API for `JOBS`, `OBJ_bodies` and the registry | `replies.>`, `_INBOX.>` |
+| `worker` | `replies.>`, acks on `JOBS`, consumers on `JOBS`, the object store and the registry | `notify.jobs.>`, `cancel.>`, `_INBOX.>` |
+| `observer` | Read-only JetStream API for `JOBS` and the registry | `_INBOX.>` |
+
+These lists were checked against a running cluster (chat, streaming, affinity, System One,
+bodies through the object store, cancellation, `clusfer status`) with no permission violations.
+If you change `CLUSFER_REGISTRY_BUCKETS`, rename `LICTOR_` in the config to match. If NATS also
+serves other applications, give clusfer its own account so their subjects never meet.
+
+**At rest.** Queued jobs and large bodies are stored by JetStream (jobs until answered, at most
+10 minutes; bodies are deleted after use and expire after 15 minutes). To encrypt the store,
+add `cipher: chachapoly` and `key: $JS_KEY` to the `jetstream` block.
+
+**Monitoring port.** Bind NATS's HTTP monitoring (`http:`) to localhost or an internal network.
+
+## Network
+
+- **Workers listen on nothing** unless `CLUSFER_METRICS_LISTEN` is set; they connect out to
+  NATS. Engines bind to `127.0.0.1`.
+- **NATS** is the only port workers need: 4222, TLS only. Restrict it by source address where
+  you can (cloud firewall, security group).
+- **The gateway** should not face the internet directly: put it behind a TLS-terminating proxy
+  (below) and expose only that.
+- **Metrics** go on an internal address (below).
+
+## API keys
+
+- Use a keys file (`CLUSFER_KEYS_FILE`): one `key_id = sha256` line per client, made with
+  `clusfer keys add <id>`. The file holds hashes only; the key is printed once. The key id
+  appears in metrics and usage logs, so name keys after clients.
+- Rotate by adding the new key's line, moving the client to it, removing the old line, and
+  restarting the gateway (the file is read at start).
+- `CLUSFER_API_KEY` (one key) is for testing; `CLUSFER_INSECURE_NO_AUTH` is for development
+  only and must never be set on a reachable gateway.
+- There are no per-key quotas or concurrency limits yet: one client can use all the capacity
+  (the queue answers 429 once a model's oldest job waits past `CLUSFER_MAX_QUEUE_AGE`). Until
+  then, give untrusted or shared workloads their own gateway and models.
+
+## HTTPS
+
+The gateway speaks plain HTTP. Terminate TLS in front of it: Caddy (as in the production
+compose, which also gets the certificate), nginx, or a cloud load balancer. For streamed
+answers, turn off response buffering (`flush_interval -1` in Caddy, `proxy_buffering off` in
+nginx) and allow long requests (up to `CLUSFER_REQUEST_TIMEOUT`, 5 minutes by default).
+
+## Metrics
+
+`/metrics` shows model names, API key ids and traffic. On the gateway, set
+`CLUSFER_METRICS_LISTEN` to an internal address: `/metrics` then leaves the public API listener.
+Set `CLUSFER_METRICS_TOKEN` on gateways and workers to require `Authorization: Bearer <token>`.
+A worker's `/engines/<instance>/metrics` passes through its engine's metrics under the same
+token.
+
+## Logs
+
+The gateway logs one line per request with the key id, model, status, worker, token counts and
+timings, not the prompt or the answer. Engines' own output is forwarded into the worker's log;
+llama.cpp and vLLM do not log prompts at their default levels, so keep them there.
+
+## Checklist
+
+- [ ] NATS: a user (or NKey, or creds) per role, with `nats.conf`'s permissions
+- [ ] NATS: TLS on, `tls://` URLs, clients checking the CA; mutual TLS if workers are remote
+- [ ] NATS: monitoring port internal; port 4222 limited by source where possible
+- [ ] Gateway: keys file, no `CLUSFER_INSECURE_NO_AUTH`, behind an HTTPS proxy
+- [ ] Metrics: internal listener and a token
+- [ ] Workers: only on trusted machines; separate NATS users if trust differs
+- [ ] Engines: vetted builds (`CLUSFER_LLAMA_SERVER`, `CLUSFER_VLLM`) or pinned images

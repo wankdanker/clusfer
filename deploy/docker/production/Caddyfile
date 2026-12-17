@@ -1,0 +1,10 @@
+# HTTPS in front of the gateway. Caddy gets and renews a certificate for the domain (it
+# must point at this host, with ports 80 and 443 open). /metrics stays internal: the
+# gateway serves it on its own port, which Caddy does not forward.
+{$CLUSFER_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy gateway:8080 {
+		# Streamed answers go out as they arrive.
+		flush_interval -1
+	}
+}

@@ -1,0 +1,96 @@
+# A hardened single-host clusfer: NATS with TLS and a user per role (nats.conf), the gateway
+# behind Caddy for HTTPS, API keys from a keys file, and metrics on an internal port with a
+# token. Workers usually run on other machines; the `worker` profile shows one here.
+# docs/security.md explains each choice. Before the first start:
+#
+#   cp env.example .env            # then fill in the passwords and the domain
+#   mkdir -p tls keys              # tls/: ca.crt, server.crt, server.key (see docs/security.md)
+#   clusfer keys add my-app        # put its line in keys/keys.txt; give the key to the app
+#   docker compose up -d
+#
+# Only Caddy publishes ports (80 and 443). NATS's port is published for remote workers;
+# drop that line if every worker runs on this host.
+
+x-clusfer: &clusfer
+  image: ${CLUSFER_IMAGE:-ghcr.io/wankdanker/clusfer:latest}
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    nats:
+      condition: service_healthy
+
+services:
+  nats:
+    image: nats:2.11-alpine
+    command: ["-c", "/etc/nats/nats.conf"]
+    restart: unless-stopped
+    environment:
+      GATEWAY_PASSWORD: ${GATEWAY_PASSWORD:?set GATEWAY_PASSWORD in .env}
+      WORKER_PASSWORD: ${WORKER_PASSWORD:?set WORKER_PASSWORD in .env}
+      OBSERVER_PASSWORD: ${OBSERVER_PASSWORD:?set OBSERVER_PASSWORD in .env}
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro
+      - ./tls:/etc/nats/tls:ro
+      - nats:/data
+    ports:
+      - "4222:4222"           # TLS only; for workers on other machines
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 2s
+      retries: 30
+
+  gateway:
+    <<: *clusfer
+    command: ["gateway"]
+    environment:
+      CLUSFER_NATS_URL: tls://nats:4222
+      CLUSFER_NATS_USER: gateway
+      CLUSFER_NATS_PASSWORD: ${GATEWAY_PASSWORD}
+      CLUSFER_NATS_TLS_CA: /etc/clusfer/tls/ca.crt
+      CLUSFER_KEYS_FILE: /etc/clusfer/keys/keys.txt
+      CLUSFER_METRICS_LISTEN: 0.0.0.0:9464     # reachable only on the compose network
+      CLUSFER_METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in .env}
+      CLUSFER_LOG_FORMAT: json
+    volumes:
+      - ./tls/ca.crt:/etc/clusfer/tls/ca.crt:ro
+      - ./keys:/etc/clusfer/keys:ro
+    expose: ["8080", "9464"]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      CLUSFER_DOMAIN: ${CLUSFER_DOMAIN:?set CLUSFER_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on: [gateway]
+
+  # A worker on this host. On other machines run the same image (or the binary) with the
+  # same variables, CLUSFER_NATS_URL pointing at this host's NATS name in the certificate.
+  worker:
+    <<: *clusfer
+    profiles: ["worker"]
+    command: ["worker"]
+    read_only: false            # it installs engines into its volume and writes temp files
+    environment:
+      CLUSFER_NATS_URL: tls://nats:4222
+      CLUSFER_NATS_USER: worker
+      CLUSFER_NATS_PASSWORD: ${WORKER_PASSWORD}
+      CLUSFER_NATS_TLS_CA: /etc/clusfer/tls/ca.crt
+      CLUSFER_MODEL: ${CLUSFER_MODEL:-tiny=unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M}
+      CLUSFER_METRICS_LISTEN: 0.0.0.0:9464
+      CLUSFER_METRICS_TOKEN: ${METRICS_TOKEN}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ./tls/ca.crt:/etc/clusfer/tls/ca.crt:ro
+      - worker:/var/lib/clusfer
+
+volumes:
+  nats:
+  caddy:
+  worker:
