@@ -5,13 +5,14 @@
 //! server someone else runs. A value with commas goes in double quotes:
 //! `args="--max-num-seqs 64 --enforce-eager"`. A GPU list may use bare commas: `gpus=0,1`.
 //! `lora=name=source` (repeatable) serves a LoRA adapter of the model as its own public
-//! model name.
+//! model name. `endpoints=systemone` (several joined by `+`) says what the model answers
+//! instead of probing for it, for a server that rejects the probe requests.
 
 use std::collections::BTreeMap;
 
 /// Keys a spec may carry.
 pub const KEYS: &[&str] =
-    &["engine", "url", "health", "slots", "gpus", "tp", "replicas", "mem", "max-len", "args", "lora"];
+    &["engine", "url", "health", "slots", "gpus", "tp", "replicas", "mem", "max-len", "args", "lora", "endpoints"];
 
 /// A LoRA adapter served on top of a model, under its own public name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,26 @@ pub struct ModelSpec {
 impl ModelSpec {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.options.get(key).map(String::as_str)
+    }
+
+    /// The endpoints the spec declares (`endpoints=chat+embeddings`), if any.
+    pub fn endpoints(&self) -> Result<Option<std::collections::BTreeSet<String>>, String> {
+        let Some(v) = self.get("endpoints") else { return Ok(None) };
+        let known: Vec<&str> = clusfer_proto::registry::ENDPOINTS.iter().map(|(n, _)| *n).collect();
+        v.split(['+', ','])
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                if known.contains(&e) {
+                    Ok(e.to_string())
+                } else {
+                    Err(format!("model '{}': endpoint '{e}' is not one of {}", self.name, known.join(", ")))
+                }
+            })
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()
+            .and_then(|set| {
+                if set.is_empty() { Err(format!("model '{}': endpoints= is empty", self.name)) } else { Ok(Some(set)) }
+            })
     }
 
     /// A positive integer option.
@@ -117,6 +138,16 @@ fn split(s: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_endpoints() {
+        let s = parse("jev,engine=external,url=http://127.0.0.1:8091,slots=2,endpoints=systemone").unwrap();
+        assert_eq!(s.endpoints().unwrap().unwrap().into_iter().collect::<Vec<_>>(), ["systemone"]);
+        let s = parse("e,engine=external,url=http://h:1,slots=1,endpoints=embeddings+rerank").unwrap();
+        assert_eq!(s.endpoints().unwrap().unwrap().len(), 2);
+        assert!(parse("x,endpoints=talk").unwrap().endpoints().unwrap_err().contains("not one of"));
+        assert_eq!(parse("x").unwrap().endpoints().unwrap(), None);
+    }
 
     #[test]
     fn loras() {

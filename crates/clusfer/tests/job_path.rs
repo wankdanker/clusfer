@@ -125,10 +125,26 @@ async fn stub(mode: Mode, name: &'static str) -> Stub {
         )
             .into_response()
     }
+    // vidx's VideoJev server: the answer names the clip this server encoded and caches.
+    async fn systemone(State(s): State<S>, body: axum::body::Bytes) -> axum::response::Response {
+        s.hits.fetch_add(1, Ordering::SeqCst);
+        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let clip = match req["video"]["clip"].as_str() {
+            Some(c) if !c.starts_with(s.name) => {
+                return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "unknown clip"}))).into_response();
+            }
+            Some(c) => c.to_string(),
+            None => format!("{}-{}", s.name, s.hits.load(Ordering::SeqCst)),
+        };
+        axum::Json(json!({"model": req["model"], "clip": clip, "served_by": s.name,
+            "answers": {"q": {"type": "noul", "noul": 0.9}}}))
+        .into_response()
+    }
     let hits = Arc::new(AtomicUsize::new(0));
     let hung_up = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/systemone", post(systemone))
         .route("/health", get(|| async { "ok" }))
         .with_state(S { mode, name, hits: hits.clone(), hung_up: hung_up.clone() });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -220,7 +236,8 @@ async fn register(nats_url: &str, model: &str, name: &str, slots: usize, health_
         mem: None,
         slots,
         context_length: Some(4096),
-        endpoints: Some(["chat".to_string()].into()),
+        // "jev" stands for a decision model: System One only, no text generation.
+        endpoints: Some([if model == "jev" { "systemone" } else { "chat" }.to_string()].into()),
         features: Some(Default::default()),
         base_url: "http://127.0.0.1:9".into(),
         health_url,
@@ -753,6 +770,60 @@ async fn a_conversation_sticks_to_the_instance_that_answered_it() {
     assert_ne!(next, owner);
     let (_, h, _) = converse(&gw, "m", "one", 7).await;
     assert_eq!((header(&h, "x-clusfer-affinity"), header(&h, "x-clusfer-worker")), ("pinned", next.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn system_one_follow_ups_go_to_the_server_that_has_the_clip() {
+    setup();
+    let Some(server) = nats() else { return };
+    let mut stops = Vec::new();
+    let mut engines = Vec::new();
+    for name in ["a", "b", "c"] {
+        let e = stub(Mode::Ok, name).await;
+        stops.push(worker(&server.url(), "jev", &format!("{name}/jev/0"), &e, 2, Duration::from_secs(30)).await);
+        engines.push(e);
+    }
+    wait_for_consumer(&server.url(), "jev").await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, "jev").await;
+    for _ in 0..100 {
+        if gw.gw.model_summaries().get("jev").is_some_and(|s| s.healthy == 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ask = |video: Value| {
+        let url = format!("{}/v1/systemone", gw.url);
+        async move {
+            let resp = reqwest::Client::new()
+                .post(url)
+                .bearer_auth(KEY)
+                .json(&json!({"model": "jev", "video": video,
+                    "questions": {"q": {"type": "noul", "instructions": "Is a point being played?"}}}))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let h = resp.headers().clone();
+            (status, h, resp.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    for n in 0..6 {
+        let (status, h, body) = ask(json!({"path": format!("/data/clip-{n}.ts")})).await;
+        assert_eq!(status, 200, "{body}");
+        let first = header(&h, "x-clusfer-worker").to_string();
+        let clip = body["clip"].as_str().unwrap().to_string();
+        for _ in 0..3 {
+            let (status, h, body) = ask(json!({"clip": clip})).await;
+            assert_eq!(status, 200, "clip {clip}: {body}");
+            assert_eq!(header(&h, "x-clusfer-affinity"), "pinned");
+            assert_eq!(header(&h, "x-clusfer-worker"), first);
+        }
+    }
+    // A decision model generates no text: chat is refused at the gateway.
+    let (status, _, body) = converse(&gw, "jev", "x", 0).await;
+    assert_eq!(status, 400, "{body}");
+    drop((stops, engines));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

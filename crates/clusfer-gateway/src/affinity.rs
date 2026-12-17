@@ -30,12 +30,26 @@ pub fn key(model: &str, path: &str, headers: &axum::http::HeaderMap, body: &Valu
         Some(k) => format!("key\0{k}"),
         None => format!("prefix\0{}", prefix(path, body)?),
     };
+    Some(hash(model, &material))
+}
+
+/// The key of a System One clip id, which the server that encoded it returns in its answer:
+/// a request naming that clip goes back to that server, which has it cached.
+pub fn clip_key(model: &str, clip: &str) -> u128 {
+    hash(model, &format!("prefix\0{}", clip_material(clip)))
+}
+
+fn clip_material(clip: &str) -> String {
+    format!("clip\0{clip}")
+}
+
+fn hash(model: &str, material: &str) -> u128 {
     let mut h = Sha256::new();
     h.update(model.as_bytes());
     h.update([0]);
     h.update(material.as_bytes());
     let d = h.finalize();
-    Some(u128::from_be_bytes(d[..16].try_into().expect("16 bytes")))
+    u128::from_be_bytes(d[..16].try_into().expect("16 bytes"))
 }
 
 /// The part of a request that stays the same for the rest of its conversation.
@@ -55,6 +69,19 @@ fn prefix(path: &str, body: &Value) -> Option<String> {
                 None => through_first_user(input.as_array()?)?,
             };
             Some(format!("{instructions}\0{rest}"))
+        }
+        "/v1/systemone" => {
+            // A video question is about a clip the server caches: follow-ups name the clip it
+            // returned (see `clip_key`), or the same file or URL again.
+            let v = &body["video"];
+            if let Some(c) = v["clip"].as_str() {
+                return Some(clip_material(c));
+            }
+            if let Some(src) = v["path"].as_str().or_else(|| v["url"].as_str()) {
+                return Some(format!("video\0{src}"));
+            }
+            let state = &body["state"];
+            Some(head(&state.as_str().map(str::to_string).unwrap_or_else(|| state.to_string())))
         }
         // Embeddings and reranking keep nothing between requests.
         _ => None,
@@ -160,6 +187,20 @@ mod tests {
         h.insert("x-session-affinity", "s2".parse().unwrap());
         assert_eq!(key("m", "/v1/chat/completions", &h, &a), key("m", "/v1/chat/completions", &h, &b));
         assert_eq!(key("m", "/v1/embeddings", &h, &json!({})), key("m", "/v1/chat/completions", &h, &a));
+    }
+
+    #[test]
+    fn system_one() {
+        let h = HeaderMap::new();
+        let p = "/v1/systemone";
+        let by_path = key("m", p, &h, &json!({"video": {"path": "/a.ts"}, "questions": {"x": {}}}));
+        assert_eq!(by_path, key("m", p, &h, &json!({"video": {"path": "/a.ts"}, "questions": {"y": {}}})));
+        assert_ne!(by_path, key("m", p, &h, &json!({"video": {"path": "/b.ts"}})));
+        assert_eq!(key("m", p, &h, &json!({"video": {"clip": "c1"}})), Some(clip_key("m", "c1")));
+        assert_eq!(
+            key("m", p, &h, &json!({"state": "s", "questions": {"x": {}}})),
+            key("m", p, &h, &json!({"state": "s"}))
+        );
     }
 
     #[test]

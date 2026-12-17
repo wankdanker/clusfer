@@ -28,6 +28,8 @@ fn probe_body(endpoint: &str, model: &str) -> Value {
         "embeddings" => json!({"model": model, "input": "hi"}),
         "responses" => json!({"model": model, "input": "hi", "max_output_tokens": 16}),
         "rerank" => json!({"model": model, "query": "hi", "documents": ["hello"]}),
+        "systemone" => json!({"model": model, "state": "hi",
+            "questions": {"probe": {"type": "noul", "instructions": "Is this a greeting?"}}}),
         _ => json!({}),
     }
 }
@@ -65,6 +67,11 @@ pub async fn discover(base: &str, model: &str) -> Capabilities {
         if ok {
             caps.endpoints.insert(name.to_string());
         }
+    }
+    // A decision model (System One) keeps a chat template but generates no text, so the
+    // template's tool and reasoning support mean nothing for it.
+    if !caps.endpoints.contains("chat") && !caps.endpoints.contains("responses") {
+        caps.features.retain(|f| !matches!(f.as_str(), "tools" | "parallel_tools" | "reasoning"));
     }
     // Without llama.cpp's template capabilities, try a tool call: vLLM refuses `tools`
     // unless it was started with tool calling on.
@@ -150,5 +157,30 @@ mod tests {
         assert_eq!(c.endpoints.iter().cloned().collect::<Vec<_>>(), vec!["embeddings"]);
         assert!(c.features.is_empty());
         assert_eq!(c.context_length, Some(8192));
+    }
+
+    #[tokio::test]
+    async fn decision_model() {
+        crate::install_crypto();
+        let app = Router::new()
+            .route(
+                "/props",
+                get(|| async {
+                    axum::Json(json!({"chat_template_caps": {"supports_tools": true},
+                    "default_generation_settings": {"n_ctx": 4096}}))
+                }),
+            )
+            .route("/v1/chat/completions", post(|| async { (StatusCode::NOT_IMPLEMENTED, "a decision model") }))
+            .route(
+                "/v1/systemone",
+                post(|| async { axum::Json(json!({"answers": {"probe": {"type": "noul", "noul": 0.5}}})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = discover(&base, "d").await;
+        assert_eq!(c.endpoints.iter().cloned().collect::<Vec<_>>(), vec!["systemone"]);
+        assert!(c.features.is_empty(), "{:?}", c.features);
+        assert_eq!(c.context_length, Some(4096));
     }
 }

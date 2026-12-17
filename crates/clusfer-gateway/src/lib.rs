@@ -273,6 +273,7 @@ impl Gateway {
             .route("/v1/embeddings", post(completion))
             .route("/v1/responses", post(completion))
             .route("/v1/rerank", post(completion))
+            .route("/v1/systemone", post(completion))
             .route("/metrics", get(metrics_text))
             .route("/healthz", get(|| async { "ok" }))
             .layer(DefaultBodyLimit::max(limit))
@@ -303,6 +304,18 @@ fn error(status: StatusCode, kind: &str, message: &str) -> Response {
     };
     let body = serde_json::json!({ "error": { "message": message, "type": kind, "param": null, "code": code } });
     (status, axum::Json(body)).into_response()
+}
+
+/// A System One answer names the clip its server encoded and caches: later questions that
+/// name that clip go to the same server.
+fn remember_clip(gw: &Gateway, model: &str, owner: Option<&str>, body: &[u8]) {
+    let Some(worker) = owner else { return };
+    let Some(clip) =
+        serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| v["clip"].as_str().map(str::to_string))
+    else {
+        return;
+    };
+    gw.affinity.put(affinity::clip_key(model, &clip), worker);
 }
 
 /// Where a request went, for the `x-clusfer-affinity` header and the metrics.
@@ -738,6 +751,9 @@ async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap
                         return error(StatusCode::BAD_GATEWAY, "server_error", "could not read the reply");
                     }
                 }
+            }
+            if gw.cfg.affinity && (200..300).contains(&reply.status) && uri.path() == "/v1/systemone" {
+                remember_clip(&gw, &model, req.owner.as_deref(), &reply.body);
             }
             req.record(reply.status, metrics::usage(&reply.body), reply.engine_ms, false);
             reply_response(&req, reply)

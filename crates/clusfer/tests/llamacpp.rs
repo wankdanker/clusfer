@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 /// SmolLM2 with a LoRA adapter for it (4.9 MB), served as `bt`.
 const MODEL: &str = "tiny=unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M,slots=2,max-len=1024,\
                      lora=bt=unileon-robotics/SmolLM2-135M-Instruct-BehaviorTree-LoRA-GGUF/f16.gguf";
+/// llama.cpp's own test decision model (331 KB): answers System One questions, no text.
+const DECISION: &str = "dec=ggml-org-dev/tiny-Decision-2.0-Kai-0.6B-for-testing-GGUF:Q4_0,slots=2,max-len=512";
 const KEY: &str = "e2e-key";
 
 struct Proc(Child);
@@ -87,7 +89,7 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         &dir.path().join("a.log"),
     );
     let _b = clusfer(
-        &["worker", "--name", "b", "--accel", "cpu", "--data-dir", data, "--model", MODEL],
+        &["worker", "--name", "b", "--accel", "cpu", "--data-dir", data, "--model", MODEL, "--model", DECISION],
         &server.url(),
         &dir.path().join("b.log"),
     );
@@ -248,6 +250,48 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
     let (base, adapted, base_again) = (answer("tiny").await, answer("bt").await, answer("tiny").await);
     assert_eq!(base, base_again, "greedy answers repeat");
     assert_ne!(base, adapted, "the adapter changed nothing:\n{base}");
+    // The decision model, on worker b only: System One answers, and chat is refused.
+    let started = Instant::now();
+    let decision = loop {
+        let r = client
+            .post(format!("{gw}/v1/systemone"))
+            .bearer_auth(KEY)
+            .json(&json!({"model": "dec", "state": "The cat sat on the mat.", "questions": {
+                "animal": {"type": "noul", "instructions": "Is there an animal?"},
+                "where": {"type": "choice", "instructions": "Where is the cat?",
+                    "criteria": {"mat": "on a mat", "roof": "on a roof"}}}}))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 200 {
+            break r;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{}: {}\n{}",
+            r.status(),
+            r.text().await.unwrap(),
+            logs()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    assert_eq!(decision.headers()["x-clusfer-worker"], "b/dec/0");
+    let d: Value = decision.json().await.unwrap();
+    assert!(d["answers"]["animal"]["noul"].as_f64().is_some_and(|p| (0.0..=1.0).contains(&p)), "{d}");
+    assert!(["mat", "roof"].contains(&d["answers"]["where"]["choice"].as_str().unwrap_or("")), "{d}");
+    let list: Value =
+        client.get(format!("{gw}/v1/models")).bearer_auth(KEY).send().await.unwrap().json().await.unwrap();
+    let dec = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "dec").expect("dec is listed");
+    assert_eq!(dec["capabilities"]["endpoints"], json!(["systemone"]), "{dec}");
+    let refused = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "dec", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+
     let status = Command::new(env!("CARGO_BIN_EXE_clusfer"))
         .args(["status", "--json"])
         .env("CLUSFER_NATS_URL", server.url())
@@ -255,10 +299,10 @@ async fn two_llamacpp_workers_answer_and_survive_one_stopping() {
         .unwrap();
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-    // Two instances, each registered under the model's name and the adapter's.
-    assert_eq!(status["instances"].as_array().unwrap().len(), 4, "{status}");
+    // Two instances, each registered under the model's name and the adapter's, and dec.
+    assert_eq!(status["instances"].as_array().unwrap().len(), 5, "{status}");
     let names: Vec<&str> = status["models"].as_array().unwrap().iter().filter_map(|m| m["model"].as_str()).collect();
-    assert_eq!(names, ["bt", "tiny"], "{status}");
+    assert_eq!(names, ["bt", "dec", "tiny"], "{status}");
 
     // Stop worker a (drains, then stops its engine); b keeps answering everything.
     terminate(&mut a.0);

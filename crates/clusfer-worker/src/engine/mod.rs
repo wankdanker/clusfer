@@ -111,6 +111,7 @@ pub fn plan(specs: &[ModelSpec], hw: &Hardware) -> Result<Vec<Plan>, String> {
     let mut plans = Vec::new();
     for (i, s) in specs.iter().enumerate() {
         let kind = choose(s, hw)?;
+        s.endpoints()?; // a bad endpoints= fails at start, not after the engine loads
         let name = &s.name;
         let replicas = s.count("replicas")?;
         let slots = s.count("slots")?;
@@ -386,8 +387,8 @@ pub fn start(
             mem: p.mem,
             slots: p.slots,
             context_length,
-            endpoints: None,
-            features: None,
+            features: s.endpoints()?.map(|_| Default::default()),
+            endpoints: s.endpoints()?,
             base_url: base.clone(),
             health_url,
             worker: worker.clone(),

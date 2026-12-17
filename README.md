@@ -13,14 +13,19 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
                                      (jobs.<model>)  ◄── clusfer worker ──► engine on 127.0.0.1
 ```
 
-> **Status: early.** The job path works and is tested end to end against a real `nats-server`:
-> queueing, replies, retries on another worker, redelivery after a worker dies, deadlines, 429
-> backpressure and token metering. Workers detect their hardware, install and supervise llama.cpp
-> (CPU, Apple Metal, Vulkan on NVIDIA and AMD) and vLLM (NVIDIA), and run several instances and
-> models per machine. llama.cpp on CPU is tested end to end in CI; the vLLM path has not run on a
-> GPU yet. Workers register in Lictor, and `/v1/models` lists what the cluster serves with each
-> model's capabilities. Streamed answers (`"stream": true`) pass through as they are generated,
-> and a request whose client hangs up is stopped. See [Roadmap](#roadmap).
+> **Status: v0.2, ready to try, not yet run in production.** Tested end to end against a real
+> `nats-server`, with llama.cpp on CPU in CI:
+> - **Queueing and replies:** retries on another worker, redelivery after a worker dies,
+>   deadlines, 429 backpressure, token metering, streamed answers and cancellation when the client
+>   hangs up.
+> - **Routing:** session affinity, bodies too large for a NATS message, LoRA adapters, and System
+>   One decision models.
+> - **Workers:** they detect their hardware, check that the weights fit, install and supervise
+>   llama.cpp (CPU, Apple Metal, Vulkan on NVIDIA and AMD) and vLLM (NVIDIA), and register in
+>   Lictor, which `/v1/models` and `clusfer status` read.
+>
+> Not yet tested: vLLM on a real GPU, and a cluster under production load. See
+> [Roadmap](#roadmap).
 
 ## Install
 
@@ -166,6 +171,7 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `url` | `external`: the engine's root URL | |
 | `health` | `external`: health URL, or `none` | `<url>/health` |
 | `lora` | A LoRA adapter served as its own model: `lora=name=source` (repeatable) | |
+| `endpoints` | What the model answers, joined by `+` (e.g. `endpoints=systemone`), for a server that rejects the probe requests | probed |
 
 Engines and how the worker gets them:
 
@@ -204,8 +210,8 @@ quantizations only when they have been checked to answer alike.
 
 ## The API
 
-`POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses` and `/v1/rerank`
-pass the body to the engine unchanged. `GET /metrics` gives Prometheus counters per key and model
+`POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/rerank`
+and `/v1/systemone` pass the body to the engine unchanged. `GET /metrics` gives Prometheus counters per key and model
 (requests by status, seconds, prompt and completion tokens).
 
 With `"stream": true` the engine's server-sent events reach the client as the engine sends them:
@@ -217,6 +223,25 @@ worker died; it sends a ping every 10 s while the engine is quiet) ends it the s
 usage is counted from the stream's usage chunk (llama.cpp sends one; OpenAI-style engines when
 asked with `stream_options.include_usage`).
 
+### System One decision models
+
+`/v1/systemone` is the typed-decision API: a `state` and named questions (`noul`, `choice`,
+`score`), answered with probabilities in one pass, no generated text. llama.cpp serves it for
+decision-model GGUFs, and the worker finds it like any other endpoint, so such a model is listed
+with `"endpoints": ["systemone"]` and its chat requests are refused at the gateway:
+
+```bash
+clusfer worker --model dec=ggml-org-dev/tiny-Decision-2.0-Kai-0.6B-for-testing-GGUF:Q4_0
+curl $GW/v1/systemone -H 'Authorization: Bearer dev-key' -d '{"model": "dec", "state": "The cat sat on the mat.",
+  "questions": {"animal": {"type": "noul", "instructions": "Is there an animal?"}}}'
+```
+
+A video System One server such as vidx's VideoJev service (`vidx-system1`) joins as an external
+engine. It needs a `video` in every request, so it would refuse the probe; declare the endpoint
+instead: `--model videojev,engine=external,url=http://127.0.0.1:8091,slots=4,endpoints=systemone`.
+A `video.path` is read on the worker's machine. Its answers name the clip it encoded and caches,
+and later questions that name that `clip` go to the same instance (see below).
+
 ### Session affinity
 
 Engines keep recent prompts cached: llama.cpp per slot (picking the slot whose prompt matches
@@ -227,8 +252,9 @@ instance answered each conversation and sends its next request to that instance'
 
 A conversation is recognised by, in order: an `X-Session-Affinity` header, OpenAI's
 `prompt_cache_key` field, or a hash of the start of the prompt (for chat, the messages through
-the first user message; for `/v1/completions`, the first 4096 characters), so clients need no
-setup. If the instance has not taken the request within `CLUSFER_AFFINITY_WAIT` (it is busy),
+the first user message; for `/v1/completions`, the first 4096 characters; for `/v1/systemone`,
+the video's clip, path or URL, else the state), so clients need no setup. A System One answer's
+`clip` id is remembered too, so a follow-up naming it reaches the server that has it cached. If the instance has not taken the request within `CLUSFER_AFFINITY_WAIT` (it is busy),
 the request moves to the shared queue and any instance takes it; one that is unhealthy or gone is
 not used at all. Each answer carries `x-clusfer-affinity`: `pinned`, `moved`, `new` (no instance
 known yet) or `none` (no key, such as embeddings), and `/metrics` counts them per model
@@ -345,17 +371,14 @@ tab to build everything without publishing. Linux builds need `cargo-zigbuild` (
 
 ## Roadmap
 
-1. ~~Engines~~ (done): llama.cpp and vLLM installed and supervised by the worker, hardware
-   detection, several instances and models per machine, and a check that the weights fit.
-   Still to do: a first vLLM run on an NVIDIA GPU, ROCm vLLM.
-2. ~~Lictor registration~~ (done): instances registered with hardware, slots, health and probed
-   capabilities; `/v1/models` and `clusfer status` from the registry.
-3. ~~Deploy kit~~ (done): an image for the gateway and workers, a compose example, an install
-   script, `.deb`/`.rpm` packages and systemd units. Still to do: Kubernetes manifests (Kustomize,
-   for Flux) for NATS and the gateway.
-4. ~~Streamed replies, cancellation on disconnect, large bodies~~ (done).
-5. ~~Session affinity~~ (done): a conversation goes to the instance that holds its prompt in cache.
-6. ~~LoRA adapters~~ (done): each served under its own model name on the model's instances.
+What is left, roughly in order:
+
+1. **vLLM on a GPU:** a first run on an NVIDIA machine (the path is built and unit-tested, but
+   has not served a request on real hardware), then ROCm vLLM on AMD.
+2. **Kubernetes manifests:** NATS and the gateway as plain Kustomize manifests for Flux GitOps,
+   with NATS accounts for gateways, workers and Lictor.
+3. **Pilot:** replay recorded traffic at 8 to 64 slots per model, kill workers and a NATS node
+   under load, and compare answer quality with a hosted provider.
 
 ## License
 

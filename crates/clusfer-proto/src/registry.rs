@@ -60,6 +60,8 @@ pub const ENDPOINTS: &[(&str, &str)] = &[
     ("embeddings", "/v1/embeddings"),
     ("responses", "/v1/responses"),
     ("rerank", "/v1/rerank"),
+    // Decision models (llama.cpp, vidx's VideoJev server): typed answers, no generated text.
+    ("systemone", "/v1/systemone"),
 ];
 
 /// The registry name of an API path, if the gateway routes it.
