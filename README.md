@@ -13,7 +13,7 @@ consumer ──HTTPS──► clusfer gateway ──► NATS JetStream ◄──
                                      (jobs.<model>)  ◄── clusfer worker ──► engine on 127.0.0.1
 ```
 
-> **Status: v0.4, ready to try, not yet run in production.** Tested end to end against a real
+> **Status: v0.5, ready to try, not yet run in production.** Tested end to end against a real
 > `nats-server`, with llama.cpp on CPU in CI:
 > - **Queueing and replies:** retries on another worker, redelivery after a worker dies,
 >   deadlines, 429 backpressure, token metering, streamed answers and cancellation when the client
@@ -47,7 +47,7 @@ that runs the gateway or a worker. The newest release's downloads:
 | Debian, Ubuntu / Red Hat, Fedora | `.deb` and `.rpm` on the [release page](https://github.com/wankdanker/clusfer/releases/latest) |
 
 On Linux or macOS, this script picks the right download and installs it in `/usr/local/bin`
-(or `~/.local/bin`); `CLUSFER_VERSION=v0.4.0` pins a release:
+(or `~/.local/bin`); `CLUSFER_VERSION=v0.5.0` pins a release:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wankdanker/clusfer/main/scripts/install.sh | sh
@@ -57,7 +57,7 @@ The packages install `/usr/bin/clusfer`, a `clusfer` user (added to the `video` 
 groups for GPU access), and two systemd units, neither started. Each reads its environment file:
 
 ```bash
-sudo apt install ./clusfer_0.4.0-1_amd64.deb     # or: sudo dnf install ./clusfer-0.4.0-1.x86_64.rpm
+sudo apt install ./clusfer_0.5.0-1_amd64.deb     # or: sudo dnf install ./clusfer-0.5.0-1.x86_64.rpm
 sudoedit /etc/clusfer/worker.env                 # CLUSFER_NATS_URL, CLUSFER_MODEL, ...
 sudo systemctl enable --now clusfer-worker       # or clusfer-gateway, with /etc/clusfer/gateway.env
 ```

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the newest clusfer release binary.
 #   curl -fsSL https://raw.githubusercontent.com/wankdanker/clusfer/main/scripts/install.sh | sh
-# Environment: CLUSFER_VERSION (a tag such as v0.4.0; default the newest release),
+# Environment: CLUSFER_VERSION (a tag such as v0.5.0; default the newest release),
 # CLUSFER_INSTALL_DIR (default /usr/local/bin, or ~/.local/bin when that is not writable).
 set -eu
 
