@@ -194,6 +194,17 @@ impl Announcer {
         node_id: String,
         hw: &Hardware,
     ) -> Result<Arc<Announcer>, String> {
+        Self::start_with(client, settings, node_id, hw, BTreeMap::new()).await
+    }
+
+    /// [`Announcer::start`] with more node metadata (the worker's name, labels...).
+    pub async fn start_with(
+        client: async_nats::Client,
+        settings: &RegistrySettings,
+        node_id: String,
+        hw: &Hardware,
+        extra: BTreeMap<String, String>,
+    ) -> Result<Arc<Announcer>, String> {
         let store = Arc::new(NatsStore::from_client(client));
         let mut cfg = AgentConfig::new(node_id);
         cfg.registry = settings.registry_config();
@@ -214,6 +225,9 @@ impl Announcer {
             node.insert(meta::GPU_MEM_MIB.to_string(), g.mem_mib.to_string());
         }
         node.insert(meta::VERSION.to_string(), env!("CARGO_PKG_VERSION").to_string());
+        for (k, v) in extra {
+            node.insert(k, v.chars().take(512).collect());
+        }
         cfg.metadata = node;
         let agent = Agent::start(store, cfg).await.map_err(|e| format!("starting the registry agent: {e}"))?;
         Ok(Arc::new(Announcer { agent }))
@@ -298,6 +312,13 @@ impl Announcer {
     /// The registry as this worker sees it.
     pub fn catalog(&self) -> &Arc<lictor_core::Catalog> {
         self.agent.catalog()
+    }
+
+    /// Take an instance out of the registry (a deployment being stopped).
+    pub async fn withdraw(&self, info: &InstanceInfo) {
+        if let Err(e) = self.agent.deregister(&info.service_id()).await {
+            tracing::debug!(instance = %info.service_id(), error = %e, "could not deregister");
+        }
     }
 
     /// Resolves when the agent stops by itself: another process took over its node id.

@@ -180,7 +180,8 @@ fn bad_arguments_are_refused_before_anything_starts() {
 
 #[test]
 fn gateway_configuration_errors() {
-    fails_with(&run(&["gateway"], &[]), "set --api-key, --keys-file, or --insecure-no-auth");
+    fails_with(&run(&["gateway"], &[]), "set --api-key, --keys-file, a JWT key, or --insecure-no-auth");
+    fails_with(&run(&["gateway", "--jwt-public-key", "/etc/hostname"], &[]), "PEM public key");
     let dir = tempfile::tempdir().unwrap();
     let keys = dir.path().join("keys.txt");
     std::fs::write(&keys, "not a keys line\n").unwrap();
@@ -194,6 +195,9 @@ fn gateway_configuration_errors() {
 #[test]
 fn worker_configuration_errors() {
     fails_with(&run(&["worker"], &[]), "no model to serve");
+    fails_with(&run(&["worker", "--managed"], &[]), "--managed-sources");
+    fails_with(&run(&["worker", "--managed", "--managed-sources", "*", "--managed-engines", "remote"], &[]), "remote");
+    fails_with(&run(&["worker", "--managed", "--managed-sources", "*", "--label", "bad label"], &[]), "bad label");
     fails_with(&run(&["worker", "--model", "tiny=x,engine=bogus"], &[]), "bogus");
     // CLUSFER_MODEL holds several models separated by ';', each checked.
     fails_with(
@@ -648,9 +652,24 @@ async fn production_nats_permissions() {
     let engine = engine(Duration::from_secs(3)).await;
     let data = tempfile::tempdir().unwrap();
     let model = format!("slow,engine=external,url={engine},slots=1,endpoints=chat");
-    let mut args: Vec<String> = ["worker", "--model", &model, "--name", "w", "--accel", "cpu", "--drain-timeout", "1s"]
-        .map(String::from)
-        .to_vec();
+    let mut args: Vec<String> = [
+        "worker",
+        "--model",
+        &model,
+        "--name",
+        "w",
+        "--accel",
+        "cpu",
+        "--drain-timeout",
+        "1s",
+        "--managed",
+        "--label",
+        "cuda96gb",
+        "--managed-sources",
+        "ggml-org/*",
+    ]
+    .map(String::from)
+    .to_vec();
     args.extend(["--data-dir".into(), data.path().display().to_string()]);
     args.extend(as_user("worker", "wpw"));
     let worker = Proc::spawn(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
@@ -732,18 +751,56 @@ async fn production_nats_permissions() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).lines().any(|l| l.starts_with("slow") && l.contains("1/1")), "{}", stdout(&o));
 
+    // Deployments: the gateway writes one, the managed worker reads it and reports (here a
+    // refusal, as the source is outside its globs) under the worker user.
+    let r = http
+        .put(format!("{base}/v1/clusfer/deployments/outside"))
+        .bearer_auth("k")
+        .json(&json!({"spec": "outside=evil/model", "labels": ["cuda96gb"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap_or_default());
+    wait_until("the worker to refuse the deployment", || {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let Ok(r) = http.get(format!("{base}/v1/clusfer/deployments/outside")).bearer_auth("k").send().await else {
+                return false;
+            };
+            r.json::<Value>().await.is_ok_and(|v| {
+                v["status"].as_array().is_some_and(|s| s.iter().any(|s| s["worker"] == "w" && s["state"] == "refused"))
+            })
+        }
+    })
+    .await;
+    // A worker may not write deployments: NATS refuses, and logs it (checked below).
+    let raw = async_nats::ConnectOptions::with_user_and_password("worker".into(), "wpw".into())
+        .require_tls(true)
+        .add_root_certificates(PathBuf::from(&ca))
+        .connect(url.as_str())
+        .await
+        .unwrap();
+    raw.publish("$KV.CLUSFER_DEPLOY.sneaky", "{}".into()).await.unwrap();
+    raw.flush().await.unwrap();
+
     let (status, log) = worker.terminate();
     assert!(status.success(), "worker: {log}");
     let (status, log) = gateway.terminate();
     assert!(status.success(), "gateway: {log}");
     assert!(!log.contains("queue age is unknown"), "{log}");
-    // The only refusal: the observer asking for the oldest job during the backlog.
+    // The only refusals: the observer asking for the oldest job during the backlog, and the
+    // worker writing a deployment.
     let nats_log = nats.log();
     let refused: Vec<&str> = nats_log.lines().filter(|l| l.contains("Violation")).collect();
-    assert!(!refused.is_empty(), "the observer should have been refused job contents");
+    assert!(refused.iter().any(|l| l.contains("user:observer")), "the observer should have been refused job contents");
+    assert!(
+        refused.iter().any(|l| l.contains("user:worker")),
+        "the worker should have been refused a deployment: {nats_log}"
+    );
     for l in refused {
         assert!(
-            l.contains("user:observer") && l.ends_with("Subject \"$JS.API.STREAM.MSG.GET.JOBS\""),
+            (l.contains("user:observer") && l.ends_with("Subject \"$JS.API.STREAM.MSG.GET.JOBS\""))
+                || (l.contains("user:worker") && l.ends_with("Subject \"$KV.CLUSFER_DEPLOY.sneaky\"")),
             "unexpected: {l}"
         );
     }

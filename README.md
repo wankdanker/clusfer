@@ -169,9 +169,15 @@ environment (the CLYOPS rule).
 | `CLUSFER_WHISPER_SERVER` | worker | `whisper-server` for `engine=whispercpp` (default: from PATH) |
 | `CLUSFER_FIT_CHECK` | worker | `on` (default) or `off`: check each model's weights fit before starting |
 | `CLUSFER_INSTALL_ONLY` | worker | Install the engines, then exit (bakes images and volumes) |
+| `CLUSFER_MANAGED` | worker | Also run the [deployments](#deployments) that name this worker or match its labels |
+| `CLUSFER_LABELS` | worker | Labels deployments can target, comma-separated (or repeat `--label`) |
+| `CLUSFER_MANAGED_SOURCES` | worker | Sources deployments may load, as comma-separated globs (required with `--managed`) |
+| `CLUSFER_MANAGED_ENGINES` | worker | Engines deployments may use (default `llamacpp,vllm,whispercpp`) |
 | `CLUSFER_LISTEN` | gateway | Listen address (default `0.0.0.0:8080`) |
 | `CLUSFER_API_KEY` | gateway | Accept one key |
-| `CLUSFER_KEYS_FILE` | gateway | File of `key_id = sha256` lines; `clusfer keys add <id>` makes a key and its line |
+| `CLUSFER_KEYS_FILE` | gateway | File of `key_id = sha256 [scopes]` lines; `clusfer keys add <id> [--scopes inference,deploy]` makes a key and its line |
+| `CLUSFER_JWT_PUBLIC_KEY`, `CLUSFER_JWT_SECRET_FILE` | gateway | Also accept JWTs: signed by this PEM public key (RS256, ES256, EdDSA), or with the HS256 secret in this file |
+| `CLUSFER_JWT_ISSUER`, `CLUSFER_JWT_AUDIENCE` | gateway | Claims JWTs must carry (`iss`, `aud`) |
 | `CLUSFER_MAX_BODY` | gateway | Largest request body (default 32 MiB) |
 | `CLUSFER_KEY_MAX_IN_FLIGHT` | gateway | Most requests one API key may have queued or running at once; more get 429 with `Retry-After: 1` (default 0: no limit) |
 | `CLUSFER_REQUEST_TIMEOUT` | gateway | Longest a request may queue and run (default `300s`) |
@@ -532,6 +538,78 @@ INSTANCE       STATUS   SOURCE                                      ENGINE    AC
 home-a/tiny/0  passing  unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M  llamacpp  cpu    -     2      vm    home
 home-b/tiny/0  passing  unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M  llamacpp  cpu    -     3      vm    home
 ```
+
+## Deployments
+
+Models given with `--model` are fixed when a worker starts. A worker started with `--managed`
+also runs models it is told to from one place: a **deployment** names a model spec and where it
+runs, either by worker name or by labels. Encode what a machine is in its labels (`cuda96gb`,
+`pool=prod`) and deploy to that:
+
+```bash
+# on each GPU machine: opt in, say what it is, and say which models it may load
+clusfer worker --managed --label cuda96gb --label pool=prod \
+  --managed-sources 'Qwen/*,unsloth/*' --nats-url ...
+
+# from anywhere, with a key that has the deploy scope
+export CLUSFER_GATEWAY_URL=https://gw.example.com CLUSFER_DEPLOY_TOKEN=...
+clusfer deploy 'qwen=Qwen/Qwen3-32B-FP8,engine=vllm,max-len=32768' --label cuda96gb --label pool=prod
+clusfer deployments
+clusfer workers
+clusfer undeploy qwen
+```
+
+```
+NAME  SPEC                                               TARGET                          WORKERS
+qwen  qwen=Qwen/Qwen3-32B-FP8,engine=vllm,max-len=32768  label:cuda96gb,label:pool=prod  gpu-a serving; gpu-b installing
+```
+
+A deployment runs on every managed worker that has **all** its labels, plus every worker it
+names (`--worker`). Workers that join later pick it up; removing it (or a label from the
+deployment) drains and stops the model on the workers that ran it. Deployments live in a NATS KV
+bucket (`CLUSFER_DEPLOY`, the desired state); each worker writes what it made of each one to
+`CLUSFER_DEPLOY_STATUS` (`installing`, `starting`, `serving`, `unhealthy`, `failed` or
+`refused`, with a reason) every minute, and an entry vanishes five minutes after its worker
+stops. There is no controller: workers read the deployments themselves on every change and every
+30 s, so a worker that was offline catches up when it reconnects. A deployment that fails to
+start is tried again after 1 minute, doubling up to an hour.
+
+**What a deployment may ask for is limited by the worker, not the deployer:**
+
+- Only engines in `--managed-engines` (default `llamacpp`, `vllm`, `whispercpp`).
+  `external` and `remote` cannot be deployed: they would point the worker at URLs and send it
+  credentials.
+- Only sources matching a glob in `--managed-sources` (`*` matches anything, `/` included;
+  `?` one character). LoRA adapters must match too.
+- Only these spec keys: `engine`, `slots`, `gpus`, `tp`, `replicas`, `mem`, `max-len`,
+  `endpoints`, `threads`, `tier`, `overflow-after`, `alias` and `lora`. No `args`,
+  `url`, `header`, `auth` or key settings, so a deployment cannot pass flags to an engine or read
+  the worker's environment.
+- It must fit next to what already runs: the worker plans it with its `--model` models and its
+  other deployments, and refuses one that would clash with a name, change how existing models
+  share a GPU, or not fit its memory (`CLUSFER_FIT_CHECK`).
+
+A refused deployment shows `refused` and why in `clusfer deployments`, and is looked at again on
+every pass, so freeing room or fixing the spec is enough.
+
+**The API** is on the gateway, under `/v1/clusfer/`, and needs a key or JWT with the `deploy`
+scope (inference keys get 403):
+
+| Method and path | |
+|---|---|
+| `GET /v1/clusfer/deployments` | Every deployment, each with `status`: one entry per worker |
+| `GET /v1/clusfer/deployments/{name}` | One deployment |
+| `PUT /v1/clusfer/deployments/{name}` | Create or replace: `{"spec": "...", "labels": [...], "workers": [...]}` |
+| `DELETE /v1/clusfer/deployments/{name}` | Remove (204; 404 if there was none) |
+| `GET /v1/clusfer/workers` | Workers with their name, labels, `managed`, accelerator and GPUs |
+
+**Scopes.** A key in the keys file may run models (`inference`, the default), deploy them
+(`deploy`), or both: `clusfer keys add ops --scopes deploy` prints
+`ops = <sha256> deploy`. `CLUSFER_API_KEY` has both. With `CLUSFER_INSECURE_NO_AUTH`, no one can
+deploy. JWTs (`CLUSFER_JWT_PUBLIC_KEY` or `CLUSFER_JWT_SECRET_FILE`) carry scopes in a
+space-separated `scope` claim (or an `scp` array), need `exp`, and are checked against
+`CLUSFER_JWT_ISSUER` and `CLUSFER_JWT_AUDIENCE` when set; the caller shows in logs and as a
+deployment's `updated_by` as `jwt:<sub>`.
 
 ## Metrics
 

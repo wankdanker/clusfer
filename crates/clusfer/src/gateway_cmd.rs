@@ -1,6 +1,6 @@
 //! `clusfer gateway`.
 
-use clusfer_gateway::{Auth, Config, Gateway};
+use clusfer_gateway::{Auth, Config, Gateway, Jwt};
 use clyops::Values;
 
 pub async fn run(v: &Values) -> Result<(), String> {
@@ -11,10 +11,16 @@ pub async fn run(v: &Values) -> Result<(), String> {
     } else if !v.str("CLUSFER_API_KEY").is_empty() {
         Auth::single(v.str("CLUSFER_API_KEY"))
     } else if v.bool("CLUSFER_INSECURE_NO_AUTH") {
-        tracing::warn!("accepting requests without an API key (--insecure-no-auth)");
+        tracing::warn!("accepting requests without an API key (--insecure-no-auth); deployments still need a key");
         Auth::Open
+    } else if v.str("CLUSFER_JWT_PUBLIC_KEY").is_empty() && v.str("CLUSFER_JWT_SECRET_FILE").is_empty() {
+        return Err("set --api-key, --keys-file, a JWT key, or --insecure-no-auth for development".into());
     } else {
-        return Err("set --api-key, --keys-file, or --insecure-no-auth for development".into());
+        Auth::Open
+    };
+    let auth = match jwt(v)? {
+        Some(j) => auth.with_jwt(j),
+        None => auth,
     };
     let id = match v.str("CLUSFER_GATEWAY_ID") {
         "" => format!("gw-{}", ulid::Ulid::new().to_string().to_lowercase()),
@@ -59,4 +65,23 @@ pub async fn run(v: &Values) -> Result<(), String> {
         .with_graceful_shutdown(crate::shutdown_signal())
         .await
         .map_err(|e| format!("HTTP server: {e}"))
+}
+
+/// The JWT verifier the options ask for, if any.
+fn jwt(v: &Values) -> Result<Option<Jwt>, String> {
+    let (public, secret) = (v.str("CLUSFER_JWT_PUBLIC_KEY"), v.str("CLUSFER_JWT_SECRET_FILE"));
+    let jwt = match (public, secret) {
+        ("", "") => return Ok(None),
+        (p, "") => {
+            let pem = std::fs::read_to_string(p).map_err(|e| format!("reading {p}: {e}"))?;
+            Jwt::public_key(&pem).map_err(|e| format!("{p}: {e}"))?
+        }
+        ("", f) => {
+            let secret = std::fs::read(f).map_err(|e| format!("reading {f}: {e}"))?;
+            Jwt::secret(secret.trim_ascii()).map_err(|e| format!("{f}: {e}"))?
+        }
+        _ => return Err("give --jwt-public-key or --jwt-secret-file, not both".into()),
+    };
+    let opt = |k: &str| Some(v.str(k).to_string()).filter(|s| !s.is_empty());
+    Ok(Some(jwt.issuer(opt("CLUSFER_JWT_ISSUER")).audience(opt("CLUSFER_JWT_AUDIENCE"))))
 }

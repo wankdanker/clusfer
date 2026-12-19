@@ -1,11 +1,12 @@
 //! `clusfer worker`.
 
+use clusfer_proto::registry::meta;
 use clusfer_worker::announce::{self, Announcer};
 use clusfer_worker::engine::{self, Settings};
 use clusfer_worker::hw::{self, Accel};
 use clusfer_worker::overflow::Overflow;
 use clusfer_worker::spec::{self, ModelSpec};
-use clusfer_worker::{PullOptions, pull};
+use clusfer_worker::{PullOptions, managed, pull};
 use clyops::Values;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,17 +14,30 @@ use tokio_util::sync::CancellationToken;
 
 /// The models to serve: `--model` flags, else `CLUSFER_MODEL` (`;`-separated).
 pub fn model_specs(v: &Values) -> Result<Vec<ModelSpec>, String> {
+    let managed = v.bool("CLUSFER_MANAGED");
     let mut raw: Vec<String> = v.strs("CLUSFER_MODEL_ARG").into_iter().map(str::to_string).collect();
     if raw.is_empty()
         && let Ok(env) = std::env::var("CLUSFER_MODEL")
     {
         raw = env.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     }
-    if raw.is_empty() {
-        return Err("no model to serve: pass --model name=source (or set CLUSFER_MODEL)".into());
+    if raw.is_empty() && !managed {
+        return Err("no model to serve: pass --model name=source (or set CLUSFER_MODEL), or --managed".into());
     }
     let specs: Vec<ModelSpec> = raw.iter().map(|s| spec::parse(s)).collect::<Result<_, _>>()?;
     Ok(specs)
+}
+
+/// `--label` flags, else `CLUSFER_LABELS` (comma-separated).
+fn labels(v: &Values) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut raw: Vec<String> = v.strs("CLUSFER_LABEL_ARG").into_iter().map(str::to_string).collect();
+    if raw.is_empty()
+        && let Ok(env) = std::env::var("CLUSFER_LABELS")
+    {
+        raw = env.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    }
+    raw.iter().try_for_each(|l| clusfer_proto::deploy::validate_label(l))?;
+    Ok(raw.into_iter().collect())
 }
 
 /// `--data-dir`, else `/var/lib/clusfer` as root, else the user's data directory.
@@ -60,6 +74,13 @@ fn optional_path(v: &Values, var: &str) -> Option<PathBuf> {
 
 pub async fn run(v: &Values) -> Result<(), String> {
     let specs = model_specs(v)?;
+    let labels = labels(v)?;
+    let managed = v.bool("CLUSFER_MANAGED");
+    let policy = if managed {
+        Some(managed::Policy::parse(v.str("CLUSFER_MANAGED_ENGINES"), v.str("CLUSFER_MANAGED_SOURCES"))?)
+    } else {
+        None
+    };
     let force = match v.str("CLUSFER_ACCEL") {
         "auto" | "" => None,
         s => Some(s.parse::<Accel>()?),
@@ -98,13 +119,18 @@ pub async fn run(v: &Values) -> Result<(), String> {
     let shutdown = CancellationToken::new();
     let stop_engines = CancellationToken::new();
     let started = engine::start(&specs, &plans, &hw, &programs, &settings, &stop_engines, &shutdown)?;
+    let fit_check = v.str("CLUSFER_FIT_CHECK") != "off";
 
     let registry = crate::registry_settings(v);
     let node_id = announce::node_id(&settings.data_dir, &settings.worker_name);
     let infos = started.infos;
     let result = async {
         let client = crate::connect(v, "worker").await?;
-        let announcer = Announcer::start(client.clone(), &registry, node_id.clone(), &hw).await?;
+        let mut node = std::collections::BTreeMap::new();
+        node.insert(meta::WORKER_NAME.to_string(), settings.worker_name.clone());
+        node.insert(meta::LABELS.to_string(), labels.iter().cloned().collect::<Vec<_>>().join(","));
+        node.insert(meta::MANAGED.to_string(), if managed { "on" } else { "off" }.to_string());
+        let announcer = Announcer::start_with(client.clone(), &registry, node_id.clone(), &hw, node).await?;
         tracing::info!(node = %node_id, namespace = %registry.namespace, region = %registry.region, "registered with Lictor");
         for (names, inst) in infos.into_iter().zip(&started.instances) {
             // A remote's /metrics is not the worker's to pass through.
@@ -133,6 +159,22 @@ pub async fn run(v: &Values) -> Result<(), String> {
             }
             tasks.push(tokio::spawn(pull::run(client.clone(), inst, opts.clone(), shutdown.clone())));
         }
+        let managed_task = policy.map(|policy| {
+            let ctx = Arc::new(managed::Context {
+                client: client.clone(),
+                announcer: announcer.clone(),
+                hw: hw.clone(),
+                settings: settings.clone(),
+                opts: opts.clone(),
+                namespace: registry.namespace.clone(),
+                fit_check,
+                labels: labels.clone(),
+                policy,
+                static_specs: specs.clone(),
+                static_plans: plans.clone(),
+            });
+            tokio::spawn(managed::run(ctx, shutdown.clone()))
+        });
         let fenced = tokio::select! {
             _ = crate::shutdown_signal() => false,
             _ = announcer.stopped() => true,
@@ -150,6 +192,9 @@ pub async fn run(v: &Values) -> Result<(), String> {
                 Ok(Err(e)) => tracing::warn!(error = %e, "pull loop ended with an error"),
                 Err(e) => tracing::warn!(error = %e, "pull loop panicked"),
             }
+        }
+        if let Some(t) = managed_task {
+            let _ = t.await;
         }
         if fenced {
             return Err(format!("node id {node_id} was taken over by another worker"));

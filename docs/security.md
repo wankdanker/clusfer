@@ -15,7 +15,7 @@ Know who sees what before deciding what to lock down.
 
 | Part | Sees | Can do |
 |---|---|---|
-| Gateway | Every request and answer, API key hashes | Enqueue and cancel jobs, read the registry |
+| Gateway | Every request and answer, API key hashes | Enqueue and cancel jobs, read the registry, write deployments |
 | NATS | Every request and answer (in memory, and on disk for queued jobs and large bodies) | Everything; it is the cluster's core |
 | A worker | Every request and answer of the models it pulls, and large bodies in the object store | Answer jobs (correctly or not), register instances, read queued jobs of any model |
 | An engine | The requests its worker gives it | Whatever the engine software does; it runs with the worker's rights |
@@ -114,8 +114,9 @@ add `cipher: chachapoly` and `key: $JS_KEY` to the `jetstream` block.
 
 ## API keys
 
-- Use a keys file (`CLUSFER_KEYS_FILE`): one `key_id = sha256` line per client, made with
-  `clusfer keys add <id>`. The file holds hashes only; the key is printed once. The key id
+- Use a keys file (`CLUSFER_KEYS_FILE`): one `key_id = sha256 [scopes]` line per client, made
+  with `clusfer keys add <id>` (add `--scopes deploy` for an operator key; see
+  [Deployments](#deployments)). The file holds hashes only; the key is printed once. The key id
   appears in metrics and usage logs, so name keys after clients.
 - The file is read at start, so rotating a key takes two restarts (or rolling restarts of
   the gateway replicas): add the new key's line and restart; move the client to the new key;
@@ -125,6 +126,29 @@ add `cipher: chachapoly` and `key: $JS_KEY` to the `jetstream` block.
 - There are no per-key quotas or concurrency limits yet: one client can use all the capacity
   (the queue answers 429 once a model's oldest job waits past `CLUSFER_MAX_QUEUE_AGE`). Until
   then, give untrusted or shared workloads their own gateway and models.
+
+## Deployments
+
+A key or JWT with the `deploy` scope decides what managed workers run, so treat it like an
+operator credential: give it to people and automation that manage the fleet, never to an
+application, and keep inference keys inference-only (the default). Open access
+(`CLUSFER_INSECURE_NO_AUTH`) can never deploy.
+
+A deployer still cannot make a worker do more than its owner allowed. Workers take deployments
+only with `--managed`, and then only:
+
+- from the engines in `--managed-engines` (never `external` or `remote`, which would let a
+  deployment point the worker at a URL and send it the worker's credentials);
+- sources matching `--managed-sources` globs, LoRA adapters included (keep them to
+  organizations you trust: weights are code-adjacent, and llama.cpp and vLLM parse them);
+- a fixed set of spec keys, with no `args`, `url`, `header`, `auth`, `key-env`, `key-file` or
+  `allow-env`, so a deployment cannot add engine flags or read the worker's environment.
+
+In NATS, only the gateway user can write the `CLUSFER_DEPLOY` bucket. Worker users read it and
+write `CLUSFER_DEPLOY_STATUS` only, so a compromised worker cannot deploy to the others. With a
+NATS user per worker, narrow its status permission to `$KV.CLUSFER_DEPLOY_STATUS.<worker>.>`
+so it cannot report for another. The bucket keeps 10 revisions of each deployment with the
+caller and time, for an audit trail.
 
 ## HTTPS
 
@@ -169,6 +193,7 @@ llama.cpp and vLLM do not log prompts at their default levels, so keep them ther
 - [ ] NATS: TLS on, `tls://` URLs, clients checking the CA; mutual TLS if workers are remote
 - [ ] NATS: monitoring port internal; port 4222 limited by source where possible
 - [ ] Gateway: keys file, no `CLUSFER_INSECURE_NO_AUTH`, behind an HTTPS proxy
+- [ ] Deployments: `deploy` scope only on operator keys; managed workers with narrow `--managed-sources`
 - [ ] Metrics: internal listener and a token
 - [ ] Workers: only on trusted machines; separate NATS users if trust differs
 - [ ] Engines: vetted builds (`CLUSFER_LLAMA_SERVER`, `CLUSFER_VLLM`) or pinned images

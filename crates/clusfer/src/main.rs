@@ -1,6 +1,7 @@
 //! `clusfer`: worker and gateway in one binary.
 
 mod cli;
+mod deploy_cmd;
 mod gateway_cmd;
 mod status_cmd;
 mod worker_cmd;
@@ -41,13 +42,13 @@ fn main() -> ExitCode {
             println!("clusfer {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        ["keys", "add"] => return keys_add(values.str("CLUSFER_KEY_ID")),
+        ["keys", "add"] => return keys_add(values.str("CLUSFER_KEY_ID"), values.str("CLUSFER_KEY_SCOPES")),
         _ => {}
     }
 
     // `status` prints for people: only warnings unless a level was asked for.
     let level = match (path.as_slice(), values.str("CLUSFER_LOG_LEVEL")) {
-        (["status"], "info") => "warn",
+        (["status" | "deploy" | "undeploy" | "deployments" | "workers"], "info") => "warn",
         (_, l) => l,
     };
     init_logging(level, values.str("CLUSFER_LOG_FORMAT"));
@@ -64,6 +65,10 @@ fn main() -> ExitCode {
             ["worker"] => worker_cmd::run(&values).await,
             ["gateway"] => gateway_cmd::run(&values).await,
             ["status"] => status_cmd::run(&values).await,
+            ["deploy"] => deploy_cmd::deploy(&values).await,
+            ["undeploy"] => deploy_cmd::undeploy(&values).await,
+            ["deployments"] => deploy_cmd::list(&values).await,
+            ["workers"] => deploy_cmd::workers(&values).await,
             _ => Err(format!("unknown command '{}'; see clusfer --help", path.join(" "))),
         }
     });
@@ -76,13 +81,22 @@ fn main() -> ExitCode {
     }
 }
 
-fn keys_add(id: &str) -> ExitCode {
+fn keys_add(id: &str, scopes: &str) -> ExitCode {
     use rand::RngExt;
+    let list: Vec<&str> = scopes.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+    if let Some(bad) = list.iter().find(|s| clusfer_gateway::Scope::parse(s).is_none()) {
+        eprintln!("Error: unknown scope '{bad}' (inference, deploy)");
+        return ExitCode::FAILURE;
+    }
+    let scopes = match list.as_slice() {
+        [] | ["inference"] => String::new(),
+        l => format!(" {}", l.join(",")),
+    };
     let mut bytes = [0u8; 24];
     rand::rng().fill(&mut bytes);
     let key = format!("clusfer-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
     println!("key:  {key}");
-    println!("line: {id} = {}", clusfer_gateway::hash_key(&key));
+    println!("line: {id} = {}{scopes}", clusfer_gateway::hash_key(&key));
     println!("Add the line to the gateway's keys file; give the key to the consumer. It is not stored anywhere.");
     ExitCode::SUCCESS
 }

@@ -17,6 +17,8 @@ multer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ring.workspace = true
+base64.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -28,4 +30,5 @@ lictor-store-nats.workspace = true
 lictor-types.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

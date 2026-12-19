@@ -437,6 +437,170 @@ async fn the_overflow_tier_waits_until_the_queue_ages_or_no_primary_is_left() {
     stop.cancel();
 }
 
+/// Call the deployments API with `key`.
+async fn deploy_api(gw: &Gw, method: reqwest::Method, path: &str, key: &str, body: Option<Value>) -> (u16, Value) {
+    let mut req = reqwest::Client::new().request(method, format!("{}/v1/clusfer/{path}", gw.url)).bearer_auth(key);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deployment_to_a_label_runs_on_the_managed_worker_with_it() {
+    use clusfer_gateway::hash_key;
+    use clusfer_worker::engine::{Kind, Settings};
+    use clusfer_worker::managed::{self, Policy};
+    setup();
+    let Some(server) = nats() else { return };
+    let url = server.url();
+    let engine = stub(Mode::Ok, "deployed").await;
+    // An inference key, and a deploy key.
+    let keys = format!("app = {}\nops = {} deploy\n", hash_key(KEY), hash_key("ops-key"));
+    let gw = gateway(&url, |c| c.auth = Auth::from_keys_file(&keys).unwrap()).await;
+
+    // A managed worker labelled cuda96gb, started with no models.
+    let client = async_nats::connect(&url).await.unwrap();
+    let hw = clusfer_worker::hw::detect(Some(clusfer_worker::hw::Accel::Cpu));
+    let node: std::collections::BTreeMap<String, String> = [
+        ("worker_name".to_string(), "box-1".to_string()),
+        ("labels".to_string(), "cuda96gb".to_string()),
+        ("managed".to_string(), "on".to_string()),
+    ]
+    .into();
+    let announcer =
+        Announcer::start_with(client.clone(), &RegistrySettings::default(), format!("test-{}", rand_id()), &hw, node)
+            .await
+            .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Arc::new(managed::Context {
+        client,
+        announcer: announcer.clone(),
+        hw: hw.clone(),
+        settings: Settings {
+            data_dir: dir.path().into(),
+            hf_home: dir.path().join("hf"),
+            llama_server: None,
+            vllm: None,
+            whisper_server: None,
+            worker_name: "box-1".into(),
+        },
+        opts: opts(Duration::from_secs(30)),
+        namespace: RegistrySettings::default().namespace,
+        fit_check: false,
+        labels: ["cuda96gb".to_string()].into(),
+        // The stub stands in for an engine: allow it as an external server here only.
+        policy: Policy {
+            engines: vec![Kind::External],
+            sources: vec!["Qwen/*".into()],
+            extra_keys: vec!["url".into()],
+        },
+        static_specs: vec![],
+        static_plans: vec![],
+    });
+    let stop = CancellationToken::new();
+    let managed_task = tokio::spawn(managed::run(ctx, stop.clone()));
+
+    let spec = format!("tiny=Qwen/Qwen3-0.6B,engine=external,url={},slots=2,endpoints=chat", engine.url);
+    let body = json!({"spec": spec, "labels": ["cuda96gb"]});
+    let put = |key: &'static str, name: &'static str, body: Value| {
+        let gw = &gw;
+        async move { deploy_api(gw, reqwest::Method::PUT, &format!("deployments/{name}"), key, Some(body)).await }
+    };
+    assert_eq!(put(KEY, "tiny", body.clone()).await.0, 403, "an inference key cannot deploy");
+    assert_eq!(put("nope", "tiny", body.clone()).await.0, 401);
+    let (status, stored) = put("ops-key", "tiny", body).await;
+    assert_eq!(status, 200, "{stored}");
+    assert_eq!(stored["updated_by"], "ops");
+    // A source the worker does not load, and one for other machines.
+    put(
+        "ops-key",
+        "bad",
+        json!({"spec": "bad=evil/model,engine=external,url=http://x,slots=1", "labels": ["cuda96gb"]}),
+    )
+    .await;
+    put(
+        "ops-key",
+        "elsewhere",
+        json!({"spec": "other=Qwen/x,engine=external,url=http://x,slots=1", "labels": ["rocm"]}),
+    )
+    .await;
+
+    wait_for_model(&gw, "tiny").await;
+    let (status, headers, body) = chat(&gw, "tiny", Some(KEY)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(headers["x-clusfer-worker"], "box-1/tiny/0");
+    assert_eq!(body["served_by"], "deployed");
+    assert_eq!(body["model"], "Qwen/Qwen3-0.6B", "the server is asked for its own name");
+
+    let state = |list: &Value, name: &str| -> Vec<(String, String)> {
+        let d = list["data"].as_array().unwrap().iter().find(|d| d["name"] == name).cloned().unwrap_or(Value::Null);
+        d["status"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|s| (s["worker"].as_str().unwrap().to_string(), s["state"].as_str().unwrap().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut list = Value::Null;
+    for _ in 0..100 {
+        list = deploy_api(&gw, reqwest::Method::GET, "deployments", "ops-key", None).await.1;
+        if state(&list, "tiny") == [("box-1".to_string(), "serving".to_string())] && !state(&list, "bad").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(state(&list, "tiny"), [("box-1".to_string(), "serving".to_string())], "{list}");
+    assert_eq!(state(&list, "bad"), [("box-1".to_string(), "refused".to_string())], "{list}");
+    assert!(state(&list, "elsewhere").is_empty(), "no worker has the label");
+    assert_eq!(deploy_api(&gw, reqwest::Method::GET, "deployments", KEY, None).await.0, 403);
+
+    let workers = deploy_api(&gw, reqwest::Method::GET, "workers", "ops-key", None).await.1;
+    let me = workers["data"].as_array().unwrap().iter().find(|w| w["name"] == "box-1").cloned().unwrap();
+    assert_eq!((me["managed"].clone(), me["labels"].clone()), (json!(true), json!(["cuda96gb"])));
+
+    // The same, through the CLI.
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_clusfer"))
+            .args(args)
+            .args(["--gateway", &gw.url])
+            .env("CLUSFER_DEPLOY_TOKEN", "ops-key")
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+    };
+    let (ok, out) = cli(&["deployments"]);
+    assert!(ok && out.contains("label:cuda96gb") && out.contains("box-1 serving"), "{out}");
+    let (ok, out) = cli(&["workers"]);
+    assert!(ok && out.contains("box-1") && out.contains("cuda96gb"), "{out}");
+    let (ok, out) = cli(&["deploy", "spare=ggml-org/spare", "--label", "nobody-has-this"]);
+    assert!(ok && out.contains("deployed spare"), "{out}");
+    let (ok, out) = cli(&["undeploy", "spare"]);
+    assert!(ok, "{out}");
+    let (ok, out) = cli(&["undeploy", "spare"]);
+    assert!(!ok && out.contains("404"), "{out}");
+
+    // Removing it drains the worker's instance and takes the model out of the registry.
+    assert_eq!(deploy_api(&gw, reqwest::Method::DELETE, "deployments/tiny", "ops-key", None).await.0, 204);
+    let mut gone = false;
+    for _ in 0..100 {
+        if !gw.gw.model_summaries().contains_key("tiny") {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the model left the registry");
+    assert_eq!(deploy_api(&gw, reqwest::Method::DELETE, "deployments/tiny", "ops-key", None).await.0, 404);
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(20), managed_task).await.unwrap().unwrap();
+    announcer.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metrics_can_move_off_the_api_and_need_a_token() {
     setup();

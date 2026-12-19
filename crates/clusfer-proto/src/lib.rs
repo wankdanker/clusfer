@@ -18,6 +18,7 @@ use bytes::Bytes;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod bodies;
+pub mod deploy;
 pub mod prom;
 pub mod queue;
 pub mod registry;

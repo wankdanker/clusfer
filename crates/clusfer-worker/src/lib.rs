@@ -9,6 +9,7 @@ pub mod google;
 pub mod health;
 pub mod hw;
 pub mod install;
+pub mod managed;
 pub mod metrics;
 pub mod overflow;
 pub mod process;

@@ -10,6 +10,8 @@
 //! engine instance it runs: `/v1/models` lists the models with at least one healthy instance.
 
 mod affinity;
+pub mod auth;
+mod deployments;
 mod metrics;
 
 use async_nats::jetstream::{self, stream::Stream};
@@ -26,67 +28,13 @@ use clusfer_proto::{self as proto, Frame, Job, Reply, ReplyMsg, limits};
 use futures::StreamExt;
 use lictor_core::{Observer, RegistryConfig};
 use lictor_types::{DiscoveryQuery, ServiceInstance};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+pub use auth::{Auth, Caller, Denied, Jwt, Scope, hash_key};
 pub use metrics::Metrics;
-
-/// Who may call the gateway.
-#[derive(Debug, Clone)]
-pub enum Auth {
-    /// No key needed (development only).
-    Open,
-    /// SHA-256 of each key (hex) → its key id.
-    Keys(HashMap<String, String>),
-}
-
-impl Auth {
-    /// One key, named `default`.
-    pub fn single(key: &str) -> Auth {
-        Auth::Keys(HashMap::from([(hash_key(key), "default".to_string())]))
-    }
-
-    /// A keys file: one `key_id = sha256-hex` per line; `#` starts a comment.
-    pub fn from_keys_file(text: &str) -> Result<Auth, String> {
-        let mut keys = HashMap::new();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            let (id, hash) = line.split_once('=').ok_or_else(|| format!("line {}: expected key_id = sha256", n + 1))?;
-            let (id, hash) = (id.trim(), hash.trim().to_ascii_lowercase());
-            if id.is_empty() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("line {}: expected key_id = 64 hex digits", n + 1));
-            }
-            keys.insert(hash, id.to_string());
-        }
-        if keys.is_empty() {
-            return Err("no keys in the keys file".into());
-        }
-        Ok(Auth::Keys(keys))
-    }
-
-    /// The key id for an `Authorization` header, or `None` if it is not allowed.
-    fn check(&self, headers: &HeaderMap) -> Option<String> {
-        match self {
-            Auth::Open => Some(String::new()),
-            Auth::Keys(keys) => {
-                let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-                let key = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))?.trim();
-                keys.get(&hash_key(key)).cloned()
-            }
-        }
-    }
-}
-
-/// SHA-256 of a key, as lowercase hex.
-pub fn hash_key(key: &str) -> String {
-    Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
-}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -170,6 +118,8 @@ pub struct Gateway {
     inline_limit: usize,
     /// Requests each API key has queued or running.
     per_key: Mutex<HashMap<String, usize>>,
+    /// The deployments and status buckets, once made.
+    deploy: tokio::sync::OnceCell<(jetstream::kv::Store, jetstream::kv::Store)>,
 }
 
 impl Gateway {
@@ -245,6 +195,7 @@ impl Gateway {
             stream,
             pending,
             per_key: Mutex::default(),
+            deploy: tokio::sync::OnceCell::new(),
             metrics: Metrics::default(),
             queue_cache: Mutex::default(),
             observer,
@@ -294,6 +245,12 @@ impl Gateway {
             .route("/v1/systemone", post(completion))
             .route("/v1/audio/transcriptions", post(completion))
             .route("/v1/audio/translations", post(completion))
+            .route("/v1/clusfer/deployments", get(deployments::list))
+            .route(
+                "/v1/clusfer/deployments/{name}",
+                get(deployments::get_one).put(deployments::put).delete(deployments::delete),
+            )
+            .route("/v1/clusfer/workers", get(deployments::workers))
             .route("/healthz", get(|| async { "ok" }))
             .layer(DefaultBodyLimit::max(limit))
             .with_state(self.clone())
@@ -314,7 +271,7 @@ impl Gateway {
 }
 
 /// An error in OpenAI's shape.
-fn error(status: StatusCode, kind: &str, message: &str) -> Response {
+pub(crate) fn error(status: StatusCode, kind: &str, message: &str) -> Response {
     // OpenAI's codes where one fits; `code` and `param` are strings or null, and both required.
     let code = match status {
         StatusCode::UNAUTHORIZED => Some("invalid_api_key"),
@@ -626,8 +583,9 @@ async fn form_model(content_type: &str, body: &Bytes) -> Result<String, String> 
 
 async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let started = Instant::now();
-    let Some(key_id) = gw.cfg.auth.check(&headers) else {
-        return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
+    let key_id = match gw.cfg.auth.check(&headers, Scope::Inference) {
+        Ok(c) => c.id,
+        Err(d) => return denied(d),
     };
     // A JSON body, of which only the few fields routing needs are read (see `affinity::Head`),
     // or a multipart form (audio uploads) whose `model` field is all the gateway reads; either
@@ -903,16 +861,16 @@ fn model_object(m: &ModelSummary) -> serde_json::Value {
 }
 
 async fn models(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    if gw.cfg.auth.check(&headers).is_none() {
-        return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
+    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Inference) {
+        return denied(d);
     }
     let data: Vec<_> = gw.model_summaries().values().filter(|m| m.healthy > 0).map(model_object).collect();
     axum::Json(serde_json::json!({ "object": "list", "data": data })).into_response()
 }
 
 async fn model(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if gw.cfg.auth.check(&headers).is_none() {
-        return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "missing or unknown API key");
+    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Inference) {
+        return denied(d);
     }
     match gw.model_summaries().get(&id).filter(|m| m.healthy > 0) {
         Some(m) => axum::Json(model_object(m)).into_response(),
@@ -946,26 +904,14 @@ async fn metrics_text(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Res
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], gw.metrics.render_with(&models)).into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keys_file() {
-        let h = hash_key("secret");
-        let auth = Auth::from_keys_file(&format!("# comment\nvidx-prod = {h}\n\n")).unwrap();
-        let mut headers = HeaderMap::new();
-        assert_eq!(auth.check(&headers), None);
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
-        assert_eq!(auth.check(&headers).as_deref(), Some("vidx-prod"));
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer nope"));
-        assert_eq!(auth.check(&headers), None);
-        assert!(Auth::from_keys_file("x = short").is_err());
-        assert!(Auth::from_keys_file("# nothing").is_err());
-    }
-
-    #[test]
-    fn open_auth_needs_no_key() {
-        assert_eq!(Auth::Open.check(&HeaderMap::new()).as_deref(), Some(""));
+/// The answer for a refused token.
+pub(crate) fn denied(d: Denied) -> Response {
+    match d {
+        Denied::Unauthenticated(why) => error(StatusCode::UNAUTHORIZED, "invalid_request_error", &why),
+        Denied::Forbidden(scope) => error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            &format!("this key does not have the '{}' scope", scope.name()),
+        ),
     }
 }

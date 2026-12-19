@@ -63,6 +63,16 @@ impl Metrics {
         });
     }
 
+    /// Forget an instance that was stopped (its counters stay, as counters should).
+    pub fn forget(&self, instance: &str) {
+        self.with(|s| {
+            s.in_flight.remove(instance);
+            s.slots.remove(instance);
+            s.healthy.remove(instance);
+            s.engines.remove(instance);
+        });
+    }
+
     pub fn engine(&self, instance: &str, base_url: &str) {
         self.with(|s| s.engines.insert(instance.to_string(), base_url.trim_end_matches('/').to_string()));
     }

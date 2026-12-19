@@ -54,6 +54,12 @@ pub mod meta {
     /// `overflow` for an instance that takes a model's jobs only when its other instances
     /// cannot keep up (a paid remote API behind owned hardware); absent otherwise.
     pub const TIER: &str = "tier";
+    /// Node metadata: the worker's name (`--name`).
+    pub const WORKER_NAME: &str = "worker_name";
+    /// Node metadata: the worker's labels, comma-separated.
+    pub const LABELS: &str = "labels";
+    /// Node metadata: `on` for a worker that runs deployments.
+    pub const MANAGED: &str = "managed";
 }
 
 /// API endpoints the gateway routes, by the name the registry uses for them.

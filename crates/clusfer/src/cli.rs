@@ -35,13 +35,21 @@ pub fn build() -> Cli {
     w.opt("CLUSFER_FIT_CHECK", "fit-check", "", "on", "Check that each model's weights fit its GPUs (or memory) before starting").rule("choice:on,off").group("Engines");
     w.opt("CLUSFER_METRICS_LISTEN", "metrics-listen", "", "optional", "Serve Prometheus metrics on this address, e.g. 127.0.0.1:9464 (default: off; the worker listens on nothing)").group("Metrics");
     w.opt("CLUSFER_METRICS_TOKEN", "metrics-token", "", "optional", "Bearer token /metrics requires (default: none)").rule("secret").group("Metrics");
+    w.opt("CLUSFER_MANAGED", "managed", "", "flag", "Also run the deployments that name this worker or match its labels (see 'clusfer deploy')").group("Managed");
+    w.opt_array("CLUSFER_LABEL_ARG", "label", "", "A label deployments can target, e.g. cuda96gb or pool=prod (repeatable; or CLUSFER_LABELS, comma-separated)").group("Managed");
+    w.opt("CLUSFER_MANAGED_SOURCES", "managed-sources", "", "optional", "Sources deployments may load, as comma-separated globs, e.g. 'Qwen/*,ggml-org/*' (required with --managed)").group("Managed");
+    w.opt("CLUSFER_MANAGED_ENGINES", "managed-engines", "", "llamacpp,vllm,whispercpp", "Engines deployments may use").group("Managed");
     w.opt("CLUSFER_INSTALL_ONLY", "install-only", "", "flag", "Install the engines the models need, then exit (to bake images and volumes)").group("Engines");
 
     // -- gateway ---------------------------------------------------------------
     let g = cli.command("gateway", "Serve the OpenAI-compatible HTTP API");
     g.opt("CLUSFER_LISTEN", "listen", "l", "0.0.0.0:8080", "Address to listen on").group("Gateway");
     g.opt("CLUSFER_API_KEY", "api-key", "", "optional", "Accept this one API key (key id 'default')").rule("secret").group("Gateway");
-    g.opt("CLUSFER_KEYS_FILE", "keys-file", "", "optional", "File of 'key_id = sha256' lines (see 'clusfer keys add')").rule("file:readable").group("Gateway");
+    g.opt("CLUSFER_KEYS_FILE", "keys-file", "", "optional", "File of 'key_id = sha256 [scopes]' lines (see 'clusfer keys add'); scopes: inference (the default), deploy").rule("file:readable").group("Gateway");
+    g.opt("CLUSFER_JWT_PUBLIC_KEY", "jwt-public-key", "", "optional", "Also accept JWTs signed by this PEM public key (RSA: RS256, P-256: ES256, Ed25519: EdDSA), with scopes in their 'scope' claim").rule("file:readable").group("Gateway");
+    g.opt("CLUSFER_JWT_SECRET_FILE", "jwt-secret-file", "", "optional", "Also accept JWTs signed (HS256) with the secret in this file (at least 32 bytes)").rule("file:readable").group("Gateway");
+    g.opt("CLUSFER_JWT_ISSUER", "jwt-issuer", "", "optional", "JWTs must have this 'iss'").group("Gateway");
+    g.opt("CLUSFER_JWT_AUDIENCE", "jwt-audience", "", "optional", "JWTs must have this 'aud'").group("Gateway");
     g.opt("CLUSFER_INSECURE_NO_AUTH", "insecure-no-auth", "", "flag", "Accept requests without a key (development only)").group("Gateway");
     g.opt("CLUSFER_REQUEST_TIMEOUT", "request-timeout", "", "300s", "Longest a request may queue and run").group("Gateway");
     g.opt("CLUSFER_MAX_QUEUE_AGE", "max-queue-age", "", "120s", "Answer 429 once a model's oldest waiting job is older than this").group("Gateway");
@@ -57,11 +65,36 @@ pub fn build() -> Cli {
     let k = cli.command("keys", "Manage gateway API keys");
     let add = k.command("add", "Make a new API key and print it with its keys-file line");
     add.arg("CLUSFER_KEY_ID", "Key id, e.g. vidx-prod", "", "");
+    add.opt("CLUSFER_KEY_SCOPES", "scopes", "", "inference", "What the key may do: inference, deploy, or both (inference,deploy)");
 
     // -- status ----------------------------------------------------------------
     let st = cli.command("status", "Show the models, instances and queues in the cluster");
     st.opt("CLUSFER_JSON", "json", "", "flag", "Print JSON instead of tables");
 
+    // -- deployments (through the gateway) ---------------------------------------
+    let d = cli.command("deploy", "Run a model on managed workers: every worker with all of --label, or each --worker");
+    d.arg("CLUSFER_DEPLOY_SPEC", "Model spec, as for 'worker --model': name[=source][,key=value...]", "", "");
+    d.opt("CLUSFER_DEPLOY_NAME", "name", "", "optional", "Deployment name (default: the spec's model name)").group("Deploy");
+    d.opt_array("CLUSFER_DEPLOY_LABEL", "label", "", "Run on every managed worker with this label (repeatable: a worker needs them all)").group("Deploy");
+    d.opt_array("CLUSFER_DEPLOY_WORKER", "worker", "", "Run on the managed worker with this name (repeatable)").group("Deploy");
+    gateway_api(d);
+    let u = cli.command("undeploy", "Remove a deployment; its workers drain and stop the model");
+    u.arg("CLUSFER_DEPLOY_NAME", "Deployment name", "", "");
+    gateway_api(u);
+    let ls = cli.command("deployments", "List deployments and each worker's progress");
+    ls.opt("CLUSFER_JSON", "json", "", "flag", "Print JSON instead of a table");
+    gateway_api(ls);
+    let wk = cli.command("workers", "List workers with their labels and hardware");
+    wk.opt("CLUSFER_JSON", "json", "", "flag", "Print JSON instead of a table");
+    gateway_api(wk);
+
     cli.command("version", "Print the version");
     cli
+}
+
+/// Where the deployments API is, and the token that may use it.
+#[rustfmt::skip]
+fn gateway_api(c: &mut Cli) {
+    c.opt("CLUSFER_GATEWAY_URL", "gateway", "", "http://127.0.0.1:8080", "Gateway base URL").group("Gateway");
+    c.opt("CLUSFER_DEPLOY_TOKEN", "token", "", "optional", "API key or JWT with the deploy scope").rule("secret").group("Gateway");
 }
