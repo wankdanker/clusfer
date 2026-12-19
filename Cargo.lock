@@ -1022,7 +1022,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "lictor-core"
 version = "0.1.0"
-source = "git+https://github.com/wankdanker/lictor?rev=703f9b6c26f20305bb59524e04ad148b08a627fc#703f9b6c26f20305bb59524e04ad148b08a627fc"
+source = "git+https://github.com/wankdanker/lictor?rev=d96fb19377701c81eaea5db0c434fec6c168ba53#d96fb19377701c81eaea5db0c434fec6c168ba53"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1044,7 +1044,7 @@ dependencies = [
 [[package]]
 name = "lictor-store"
 version = "0.1.0"
-source = "git+https://github.com/wankdanker/lictor?rev=703f9b6c26f20305bb59524e04ad148b08a627fc#703f9b6c26f20305bb59524e04ad148b08a627fc"
+source = "git+https://github.com/wankdanker/lictor?rev=d96fb19377701c81eaea5db0c434fec6c168ba53#d96fb19377701c81eaea5db0c434fec6c168ba53"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1057,7 +1057,7 @@ dependencies = [
 [[package]]
 name = "lictor-store-nats"
 version = "0.1.0"
-source = "git+https://github.com/wankdanker/lictor?rev=703f9b6c26f20305bb59524e04ad148b08a627fc#703f9b6c26f20305bb59524e04ad148b08a627fc"
+source = "git+https://github.com/wankdanker/lictor?rev=d96fb19377701c81eaea5db0c434fec6c168ba53#d96fb19377701c81eaea5db0c434fec6c168ba53"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -1075,7 +1075,7 @@ dependencies = [
 [[package]]
 name = "lictor-types"
 version = "0.1.0"
-source = "git+https://github.com/wankdanker/lictor?rev=703f9b6c26f20305bb59524e04ad148b08a627fc#703f9b6c26f20305bb59524e04ad148b08a627fc"
+source = "git+https://github.com/wankdanker/lictor?rev=d96fb19377701c81eaea5db0c434fec6c168ba53#d96fb19377701c81eaea5db0c434fec6c168ba53"
 dependencies = [
  "humantime",
  "serde",
@@ -1927,7 +1927,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
