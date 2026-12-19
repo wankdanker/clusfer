@@ -76,6 +76,8 @@ pub struct InstanceInfo {
     pub health_url: Option<String>,
     /// The worker label replies carry.
     pub worker: String,
+    /// The engine's own name for the model, when it is not `model` (an external server's).
+    pub upstream: Option<String>,
     /// `overflow` for an instance that takes jobs only when the others cannot keep up.
     pub tier: Option<String>,
     /// The worker reports this instance's health itself (a Lictor TTL check fed from its
@@ -242,7 +244,7 @@ impl Announcer {
                     tracing::debug!(instance = %info.service_id(), error = %e, "could not register again");
                 }
                 if info.endpoints.is_none() {
-                    let caps = caps::discover(&info.base_url, &info.model).await;
+                    let caps = caps::discover(&info.base_url, info.upstream.as_deref().unwrap_or(&info.model)).await;
                     info = InstanceInfo {
                         context_length: caps.context_length.or(info.context_length),
                         endpoints: Some(caps.endpoints),
@@ -338,6 +340,7 @@ mod tests {
             base_url: "http://127.0.0.1:41234".into(),
             health_url: Some("http://127.0.0.1:41234/health".into()),
             worker: "gpu-a/qwen3.5/1".into(),
+            upstream: None,
             tier: None,
             self_health: false,
         }
@@ -392,7 +395,7 @@ mod tests {
     #[test]
     fn vllm_models_response() {
         let body = serde_json::json!({"object":"list","data":[{"id":"q","max_model_len":32768}]});
-        assert_eq!(caps::context_from_models(&body), Some(32768));
-        assert_eq!(caps::context_from_models(&serde_json::json!({"data":[{"id":"q"}]})), None);
+        assert_eq!(caps::context_from_models(&body, "q"), Some(32768));
+        assert_eq!(caps::context_from_models(&serde_json::json!({"data":[{"id":"q"}]}), "q"), None);
     }
 }

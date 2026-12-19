@@ -481,6 +481,7 @@ pub fn start(
             base_url: if remote_setup.is_some() { remote::origin(&base) } else { base.clone() },
             health_url,
             worker: worker.clone(),
+            upstream: None,
             tier: overflow.map(|_| crate::overflow::TIER.to_string()),
             self_health: remote_setup.is_some(),
         };
@@ -499,18 +500,24 @@ pub fn start(
         if p.kind == Kind::LlamaCpp && !s.loras.is_empty() {
             adapters.insert(p.model.clone(), scales(None));
         }
-        // The name the engine knows the model by: a remote's own name for it.
-        let engine_name = match &remote_setup {
-            Some((r, _)) => r.upstream.clone(),
-            None => p.model.clone(),
+        // The name the engine knows the model by: a remote's own name for it, or an external
+        // server's when the spec gives one (a llama.cpp router serves several models and
+        // answers only to the names it lists).
+        let engine_name = match (&remote_setup, p.kind, &s.source) {
+            (Some((r, _)), _, _) => r.upstream.clone(),
+            (None, Kind::External, Some(src)) => src.clone(),
+            _ => p.model.clone(),
         };
         if engine_name != p.model {
             adapters.insert(p.model.clone(), serde_json::json!({ "model": engine_name }));
+            for info in &mut infos {
+                info.upstream = Some(engine_name.clone());
+            }
         }
         // Aliases are more names for the model itself, each its own queue. The engine knows the
         // model by its first name (vLLM refuses any other), so requests say that one.
         for alias in &s.aliases {
-            infos.push(InstanceInfo { model: alias.clone(), ..base_info.clone() });
+            infos.push(InstanceInfo { model: alias.clone(), ..infos[0].clone() });
             let mut fields = match adapters.get(&p.model) {
                 Some(serde_json::Value::Object(f)) => f.clone(),
                 _ => serde_json::Map::new(),
@@ -652,6 +659,35 @@ mod tests {
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&b).unwrap()["model"], "qwen", "asked {asked}");
         }
         assert!(plan(&[specs[0].clone(), parse("ccr.qwen,engine=external,url=x,slots=1").unwrap()], &cpu()).is_err());
+
+        // An external server that knows the model by another name (a llama.cpp router): the
+        // source is that name, and every request and probe uses it.
+        let specs = vec![
+            parse(&format!("nemo=org/Nemo-GGUF:MXFP4,engine=external,url={url},slots=1,health=none,alias=n2")).unwrap(),
+        ];
+        let plans = plan(&specs, &cpu()).unwrap();
+        let started = start(&specs, &plans, &cpu(), &Programs::default(), &settings, &stop, &stop).unwrap();
+        let ups: Vec<_> = started.infos[0].iter().map(|i| i.upstream.as_deref()).collect();
+        assert_eq!(ups, [Some("org/Nemo-GGUF:MXFP4"); 2]);
+        for asked in ["nemo", "n2"] {
+            let mut job = clusfer_proto::Job {
+                id: "j".into(),
+                model: asked.into(),
+                path: "/v1/chat/completions".into(),
+                reply_to: "r".into(),
+                deadline_ms: clusfer_proto::now_ms() + 10_000,
+                content_type: "application/json".into(),
+                key_id: String::new(),
+                body: bytes::Bytes::new(),
+                body_ref: None,
+            };
+            job.body = bytes::Bytes::from(format!(r#"{{"model":"{asked}","messages":[]}}"#));
+            let crate::Body::Whole(b) = started.instances[0].executor.run(&job).await.unwrap().body else {
+                panic!("a stream")
+            };
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["model"], "org/Nemo-GGUF:MXFP4", "asked {asked}");
+        }
     }
 
     fn specs(list: &[&str]) -> Vec<ModelSpec> {

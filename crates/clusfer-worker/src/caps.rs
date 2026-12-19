@@ -4,7 +4,11 @@
 //! counts only if it answers 2xx, so this works for any OpenAI-compatible engine. Features
 //! come from llama.cpp's `/props` (chat template capabilities, input modalities) or, for
 //! other engines, from a probe (tool calling). The context length comes from `/props`
-//! (llama.cpp's per-slot context) or `/v1/models` (vLLM's `max_model_len`).
+//! (llama.cpp's per-slot context) or `/v1/models` (vLLM's `max_model_len`, or the entry
+//! of a llama.cpp router serving several models).
+//!
+//! `model` is the name the engine knows the model by: a llama.cpp router answers only for
+//! the models it lists, and its `/props` takes the model as a query parameter.
 
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -69,6 +73,16 @@ pub fn audio_form(model: &str) -> (String, Vec<u8>) {
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
+/// Percent-encode a query value.
+fn encode(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Ask the engine at `base` (serving `model`) what it can do.
 pub async fn discover(base: &str, model: &str) -> Capabilities {
     let base = base.trim_end_matches('/');
@@ -77,21 +91,17 @@ pub async fn discover(base: &str, model: &str) -> Capabilities {
         Err(_) => return Capabilities::default(),
     };
     let mut caps = Capabilities::default();
-    let get = |path: &str| {
-        let req = client.get(format!("{base}{path}"));
+    let get = |path: &str, query: &[(&str, &str)]| {
+        let query: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect();
+        let url = if query.is_empty() { format!("{base}{path}") } else { format!("{base}{path}?{}", query.join("&")) };
+        let req = client.get(url);
         async move {
             let resp = req.send().await.ok().filter(|r| r.status().is_success())?;
             resp.json::<Value>().await.ok()
         }
     };
-    let models = get("/v1/models").await;
-    let props = get("/props").await.filter(|p| p.get("chat_template_caps").is_some() || p.get("modalities").is_some());
-    if let Some(m) = &models {
-        caps.context_length = context_from_models(m);
-    }
-    if let Some(p) = &props {
-        read_props(p, &mut caps);
-    }
+    // Endpoints first: a router loads a model on its first request, and reports its
+    // settings only once it is loaded.
     for (name, path) in ENDPOINTS {
         let req = client.post(format!("{base}{path}"));
         let req = match *name {
@@ -106,6 +116,19 @@ pub async fn discover(base: &str, model: &str) -> Capabilities {
         if ok {
             caps.endpoints.insert(name.to_string());
         }
+    }
+    let models = get("/v1/models", &[]).await;
+    let has = |p: &Value| p.get("chat_template_caps").is_some() || p.get("modalities").is_some();
+    let props = match get("/props", &[("model", model)]).await.filter(has) {
+        Some(p) => Some(p),
+        // Not every server ignores a query it does not know.
+        None => get("/props", &[]).await.filter(has),
+    };
+    if let Some(m) = &models {
+        caps.context_length = context_from_models(m, model);
+    }
+    if let Some(p) = &props {
+        read_props(p, &mut caps);
     }
     // A decision model (System One) keeps a chat template but generates no text, so the
     // template's tool and reasoning support mean nothing for it.
@@ -133,8 +156,16 @@ pub async fn discover(base: &str, model: &str) -> Capabilities {
 }
 
 /// vLLM's `max_model_len` on `/v1/models`.
-pub fn context_from_models(body: &Value) -> Option<u64> {
-    body["data"].as_array()?.iter().filter_map(|m| m["max_model_len"].as_u64()).min()
+pub fn context_from_models(body: &Value, model: &str) -> Option<u64> {
+    let list = body["data"].as_array()?;
+    let length = |m: &Value| {
+        // vLLM's max_model_len; a llama.cpp router's loaded context, else the model's own.
+        m["max_model_len"].as_u64().or(m["meta"]["n_ctx"].as_u64()).or(m["context_length"].as_u64())
+    };
+    match list.iter().find(|m| m["id"].as_str() == Some(model)) {
+        Some(m) => length(m),
+        None => list.iter().filter_map(|m| m["max_model_len"].as_u64()).min(),
+    }
 }
 
 /// llama.cpp's `/props`: template capabilities, input modalities and per-slot context.
@@ -196,6 +227,50 @@ mod tests {
         assert_eq!(c.endpoints.iter().cloned().collect::<Vec<_>>(), vec!["embeddings"]);
         assert!(c.features.is_empty());
         assert_eq!(c.context_length, Some(8192));
+    }
+
+    /// A llama.cpp router: it lists several models and answers only for one it lists.
+    #[tokio::test]
+    async fn a_router_is_asked_for_its_own_name() {
+        crate::install_crypto();
+        const ID: &str = "ggml-org/Nemo-GGUF:MXFP4";
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(json!({"data": [
+                        {"id": "other/Model-GGUF:Q8_0", "context_length": 1048576},
+                        {"id": ID, "context_length": 1048576, "meta": {"n_ctx": 131072}}]}))
+                }),
+            )
+            .route(
+                "/props",
+                get(|q: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    match q.get("model").map(String::as_str) {
+                        Some(ID) => Ok(axum::Json(json!({"chat_template_caps": {"supports_tools": true},
+                            "modalities": {"vision": true}}))),
+                        _ => Err((StatusCode::BAD_REQUEST, "which model?")),
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|body: axum::Json<Value>| async move {
+                    if body["model"] == ID {
+                        Ok(axum::Json(json!({"choices": []})))
+                    } else {
+                        Err(StatusCode::BAD_REQUEST)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(discover(&base, "nemo").await.endpoints.is_empty(), "the public name means nothing to it");
+        let c = discover(&base, ID).await;
+        assert_eq!(c.endpoints.iter().cloned().collect::<Vec<_>>(), vec!["chat"]);
+        assert_eq!(c.features.iter().cloned().collect::<Vec<_>>(), vec!["tools", "vision"]);
+        assert_eq!(c.context_length, Some(131072));
     }
 
     #[tokio::test]

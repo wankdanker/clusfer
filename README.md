@@ -185,7 +185,11 @@ environment (the CLYOPS rule).
 
 `--model name[=source][,key=value...]`. `name` is the public model name; `source` is a Hugging Face
 repo (`org/repo`, or `org/repo:quant` for GGUF), a local `.gguf` file, or a URL; for whisper.cpp,
-a `ggml-*.bin` file, URL or `org/repo/ggml-*.bin` on Hugging Face. Values containing
+a `ggml-*.bin` file, URL or `org/repo/ggml-*.bin` on Hugging Face. For `external` and `remote`,
+the source is the server's own name for the model, and requests are sent with it: a llama.cpp
+server in router mode (several models, picked by name) needs it, as in
+`--model nemo=ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF:MXFP4,engine=external,url=http://127.0.0.1:8080,slots=1`
+(`slots` matching the model's `--parallel`). Values containing
 commas go in double quotes, except GPU lists: `gpus=0,1`.
 
 | Key | Meaning | Default |

@@ -269,6 +269,7 @@ async fn register_tier(
         base_url: "http://127.0.0.1:9".into(),
         health_url,
         worker: name.into(),
+        upstream: None,
         tier: tier.map(str::to_string),
         self_health: false,
     };
