@@ -244,6 +244,30 @@ every worker. With `--model qwen=Qwen/Qwen3-8B,alias=ccr.qwen` on your own machi
 yours. Each name is its own queue and its own entry in `/v1/models`, sharing the instance's
 slots; the engine is always asked for the first name, so answers say `"model": "qwen"`.
 
+### External or remote?
+
+Both point a worker at an OpenAI-compatible server it does not start, install or restart.
+`external` is for a server you run: on the same machine or your network, answering `/health`,
+with no key. `remote` is for a service that needs a key or belongs to someone else, which may
+bill you and limit your rate, so the worker is more careful with it. A local server that wants
+a key (llama-server with `--api-key`) also works as `remote`, at `http://127.0.0.1`.
+
+| | `external` | `remote` |
+|---|---|---|
+| Health | Polls `/health` (or `health=`) every 2 s and stops taking jobs while it fails | No polling: a 401 or 403 stops it taking jobs for a minute, reported to the registry |
+| A 429 answer | Goes back to the client, like other 4xx answers | The job goes back on the queue for another try |
+| Capabilities | Probed once healthy: endpoints, tools, vision, context length | Not probed (probes could cost money): `endpoints=` lists them, chat by default |
+| `url` | The server's root; the worker adds `/v1/...` | The API root including the version (`https://openrouter.ai/api/v1`) |
+| `slots` | Required: match the server's parallel setting | 16 by default: keep it under the provider's rate limit |
+| Auth | None | `key-env=`, `key-file=` or `auth=google`, and `header=` |
+| `${NAME}` templates | No | In `url` and `header`, for `CLUSFER_VAR_*` and `allow-env=` variables |
+| Registry | The full URL | Only the scheme and host (the path can carry settings such as a project id) |
+| Engine metrics | Its `/metrics` is passed through at `/engines/<instance>/metrics` | Not passed through |
+
+In both, the source is the server's own name for the model, and requests are sent with it
+(`--model nemo=ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF:MXFP4,...`). `alias=`,
+`tier=overflow` and `max-len=` work the same way.
+
 ### Remote APIs and the overflow tier
 
 `engine=remote` makes a worker forward a model's jobs to an OpenAI-compatible API: OpenRouter,
