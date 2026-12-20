@@ -177,7 +177,9 @@ environment (the CLYOPS rule).
 | `CLUSFER_API_KEY` | gateway | Accept one key |
 | `CLUSFER_KEYS_FILE` | gateway | File of `key_id = sha256 [scopes]` lines; `clusfer keys add <id> [--scopes inference,deploy]` makes a key and its line |
 | `CLUSFER_JWT_PUBLIC_KEY`, `CLUSFER_JWT_SECRET_FILE` | gateway | Also accept JWTs: signed by this PEM public key (RS256, ES256, EdDSA), or with the HS256 secret in this file |
+| `CLUSFER_JWT_JWKS_URL` | gateway | Or accept JWTs signed by the keys an identity provider publishes (JWKS), refetched hourly and on key rotation |
 | `CLUSFER_JWT_ISSUER`, `CLUSFER_JWT_AUDIENCE` | gateway | Claims JWTs must carry (`iss`, `aud`) |
+| `CLUSFER_JWT_CALLER_CLAIM` | gateway | Claim naming the caller in logs, metrics and deployments (default `sub`) |
 | `CLUSFER_MAX_BODY` | gateway | Largest request body (default 32 MiB) |
 | `CLUSFER_KEY_MAX_IN_FLIGHT` | gateway | Most requests one API key may have queued or running at once; more get 429 with `Retry-After: 1` (default 0: no limit) |
 | `CLUSFER_REQUEST_TIMEOUT` | gateway | Longest a request may queue and run (default `300s`) |
@@ -606,10 +608,28 @@ scope (inference keys get 403):
 **Scopes.** A key in the keys file may run models (`inference`, the default), deploy them
 (`deploy`), or both: `clusfer keys add ops --scopes deploy` prints
 `ops = <sha256> deploy`. `CLUSFER_API_KEY` has both. With `CLUSFER_INSECURE_NO_AUTH`, no one can
-deploy. JWTs (`CLUSFER_JWT_PUBLIC_KEY` or `CLUSFER_JWT_SECRET_FILE`) carry scopes in a
+deploy. JWTs (`CLUSFER_JWT_PUBLIC_KEY`, `CLUSFER_JWT_SECRET_FILE` or `CLUSFER_JWT_JWKS_URL`) carry scopes in a
 space-separated `scope` claim (or an `scp` array), need `exp`, and are checked against
 `CLUSFER_JWT_ISSUER` and `CLUSFER_JWT_AUDIENCE` when set; the caller shows in logs and as a
 deployment's `updated_by` as `jwt:<sub>`.
+
+**Keycloak (or any OpenID Connect provider).** Point the gateway at the realm's key set; it
+picks each token's key by its `kid`, fetches the set again every hour and whenever a token names
+a key it has not seen (at most every 30 s), so key rotation needs nothing on the gateway:
+
+```bash
+clusfer gateway \
+  --jwt-jwks-url https://sso.example.com/realms/ops/protocol/openid-connect/certs \
+  --jwt-issuer https://sso.example.com/realms/ops \
+  --jwt-caller-claim preferred_username ...
+```
+
+In the realm, create client scopes named `inference` and `deploy` and assign them to the
+clients that should have them: Keycloak lists a token's client scopes in its `scope` claim. To
+check `aud` with `--jwt-audience`, add an audience mapper (Keycloak's default `aud` is
+`account`). `sub` is a user's UUID, hence `preferred_username` for logs. The URL must be
+`https` (plain `http` only to localhost). If the provider is down at start, the gateway starts
+anyway and refuses JWTs until a fetch works; once it has keys, a failed fetch keeps them.
 
 **Tokens without an identity provider.** `clusfer jwt` makes a key pair and signs tokens with
 it. The gateway gets only the public key, so it can check tokens but not make them:

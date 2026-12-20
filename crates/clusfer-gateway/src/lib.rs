@@ -583,7 +583,7 @@ async fn form_model(content_type: &str, body: &Bytes) -> Result<String, String> 
 
 async fn completion(State(gw): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let started = Instant::now();
-    let key_id = match gw.cfg.auth.check(&headers, Scope::Inference) {
+    let key_id = match gw.cfg.auth.check(&headers, Scope::Inference).await {
         Ok(c) => c.id,
         Err(d) => return denied(d),
     };
@@ -861,7 +861,7 @@ fn model_object(m: &ModelSummary) -> serde_json::Value {
 }
 
 async fn models(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Inference) {
+    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Inference).await {
         return denied(d);
     }
     let data: Vec<_> = gw.model_summaries().values().filter(|m| m.healthy > 0).map(model_object).collect();
@@ -869,7 +869,7 @@ async fn models(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response 
 }
 
 async fn model(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Inference) {
+    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Inference).await {
         return denied(d);
     }
     match gw.model_summaries().get(&id).filter(|m| m.healthy > 0) {

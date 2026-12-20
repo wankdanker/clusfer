@@ -182,6 +182,11 @@ fn bad_arguments_are_refused_before_anything_starts() {
 fn gateway_configuration_errors() {
     fails_with(&run(&["gateway"], &[]), "set --api-key, --keys-file, a JWT key, or --insecure-no-auth");
     fails_with(&run(&["gateway", "--jwt-public-key", "/etc/hostname"], &[]), "PEM public key");
+    fails_with(&run(&["gateway", "--jwt-jwks-url", "http://idp.example.com/certs"], &[]), "use https");
+    fails_with(
+        &run(&["gateway", "--jwt-jwks-url", "https://idp/certs", "--jwt-secret-file", "/etc/hostname"], &[]),
+        "give one of",
+    );
     let dir = tempfile::tempdir().unwrap();
     let keys = dir.path().join("keys.txt");
     std::fs::write(&keys, "not a keys line\n").unwrap();
@@ -857,4 +862,46 @@ async fn jwt_keygen_and_sign_make_tokens_the_gateway_accepts() {
     let (status, log) = gateway.terminate();
     assert!(status.success(), "{log}");
     assert!(!log.contains(&inference), "tokens stay out of the log");
+
+    // The same key, published as a JWKS (as an identity provider would): one EdDSA key, so
+    // tokens without a kid match it. The caller shows as the claim asked for.
+    let pem = std::fs::read_to_string(&public).unwrap();
+    let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    use base64::Engine;
+    let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&der[der.len() - 32..]);
+    let set = serde_json::json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "use": "sig", "x": x}]}).to_string();
+    let idp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks = format!("http://{}/certs", idp.local_addr().unwrap());
+    tokio::spawn(async move {
+        let app = axum::Router::new().route("/certs", axum::routing::get(move || std::future::ready(set.clone())));
+        axum::serve(idp, app).await.unwrap()
+    });
+    let api = format!("127.0.0.1:{}", free_port());
+    let gateway = Proc::spawn(
+        &["gateway", "--nats-url", &nats.url(), "--jwt-jwks-url", &jwks, "--jwt-caller-claim", "iss", "--listen", &api],
+        &[],
+    );
+    let models = format!("http://{api}/v1/models");
+    wait_until("the JWKS gateway", || {
+        let url = models.clone();
+        async move { reqwest::get(&url).await.is_ok() }
+    })
+    .await;
+    assert_eq!(get_text(&models, Some(&inference)).await.0, 200);
+    assert_eq!(get_text(&models, Some(&deploy)).await.0, 403);
+    let stored: serde_json::Value = reqwest::Client::new()
+        .put(format!("http://{api}/v1/clusfer/deployments/tiny"))
+        .bearer_auth(&deploy)
+        .json(&serde_json::json!({"spec": "tiny=Qwen/Qwen3-0.6B-GGUF:Q4_K_M", "labels": ["cpu"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stored["updated_by"], "jwt:ops", "the caller is the claim asked for (iss): {stored}");
+    let (status, log) = gateway.terminate();
+    assert!(status.success(), "{log}");
+    assert!(log.contains("JWT keys loaded"), "{log}");
 }

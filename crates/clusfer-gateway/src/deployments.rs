@@ -50,7 +50,7 @@ impl Gateway {
 }
 
 pub(crate) async fn list(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Deploy) {
+    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Deploy).await {
         return denied(d);
     }
     let (d, s) = match gw.buckets().await {
@@ -66,7 +66,7 @@ pub(crate) async fn list(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> 
 }
 
 pub(crate) async fn get_one(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Deploy) {
+    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Deploy).await {
         return denied(d);
     }
     let (d, s) = match gw.buckets().await {
@@ -95,7 +95,7 @@ pub(crate) async fn put(
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let caller = match gw.cfg.auth.check(&headers, Scope::Deploy) {
+    let caller = match gw.cfg.auth.check(&headers, Scope::Deploy).await {
         Ok(c) => c,
         Err(d) => return denied(d),
     };
@@ -133,7 +133,7 @@ pub(crate) async fn put(
 }
 
 pub(crate) async fn delete(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    let caller = match gw.cfg.auth.check(&headers, Scope::Deploy) {
+    let caller = match gw.cfg.auth.check(&headers, Scope::Deploy).await {
         Ok(c) => c,
         Err(d) => return denied(d),
     };
@@ -154,7 +154,7 @@ pub(crate) async fn delete(State(gw): State<Arc<Gateway>>, headers: HeaderMap, P
 }
 
 pub(crate) async fn workers(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Deploy) {
+    if let Err(d) = gw.cfg.auth.check(&headers, Scope::Deploy).await {
         return denied(d);
     }
     let Some(o) = gw.observer.get() else {

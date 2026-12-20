@@ -48,7 +48,9 @@ pub fn build() -> Cli {
     g.opt("CLUSFER_KEYS_FILE", "keys-file", "", "optional", "File of 'key_id = sha256 [scopes]' lines (see 'clusfer keys add'); scopes: inference (the default), deploy").rule("file:readable").group("Gateway");
     g.opt("CLUSFER_JWT_PUBLIC_KEY", "jwt-public-key", "", "optional", "Also accept JWTs signed by this PEM public key (RSA: RS256, P-256: ES256, Ed25519: EdDSA), with scopes in their 'scope' claim").rule("file:readable").group("Gateway");
     g.opt("CLUSFER_JWT_SECRET_FILE", "jwt-secret-file", "", "optional", "Also accept JWTs signed (HS256) with the secret in this file (at least 32 bytes)").rule("file:readable").group("Gateway");
+    g.opt("CLUSFER_JWT_JWKS_URL", "jwt-jwks-url", "", "optional", "Also accept JWTs signed by the keys an identity provider publishes here (JWKS; Keycloak: https://<host>/realms/<realm>/protocol/openid-connect/certs), refetched hourly and on key rotation").group("Gateway");
     g.opt("CLUSFER_JWT_ISSUER", "jwt-issuer", "", "optional", "JWTs must have this 'iss'").group("Gateway");
+    g.opt("CLUSFER_JWT_CALLER_CLAIM", "jwt-caller-claim", "", "sub", "JWT claim that names the caller in logs, metrics and deployments (e.g. preferred_username)").group("Gateway");
     g.opt("CLUSFER_JWT_AUDIENCE", "jwt-audience", "", "optional", "JWTs must have this 'aud'").group("Gateway");
     g.opt("CLUSFER_INSECURE_NO_AUTH", "insecure-no-auth", "", "flag", "Accept requests without a key (development only)").group("Gateway");
     g.opt("CLUSFER_REQUEST_TIMEOUT", "request-timeout", "", "300s", "Longest a request may queue and run").group("Gateway");

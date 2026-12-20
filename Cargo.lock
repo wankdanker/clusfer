@@ -217,6 +217,7 @@ version = "0.5.0"
 dependencies = [
  "async-nats",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "clusfer-gateway",
  "clusfer-proto",
@@ -255,7 +256,9 @@ dependencies = [
  "lictor-store-nats",
  "lictor-types",
  "multer",
+ "reqwest",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

@@ -134,6 +134,10 @@ operator credential: give it to people and automation that manage the fleet, nev
 application, and keep inference keys inference-only (the default). Open access
 (`CLUSFER_INSECURE_NO_AUTH`) can never deploy.
 
+With `CLUSFER_JWT_JWKS_URL`, whoever controls the identity provider (or its URL) can mint
+deploy tokens: fetch it over `https` only (clusfer refuses plain `http` except to localhost, and
+does not follow redirects), and limit who may get the `deploy` client scope in it.
+
 With `clusfer jwt keygen`, keep the private key where tokens are issued, never on the gateway
 (it needs only the `.pub`), and sign short-lived tokens: a token stays valid until its `exp`,
 and the only way to revoke tokens early is a new key pair.
