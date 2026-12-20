@@ -43,6 +43,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["keys", "add"] => return keys_add(values.str("CLUSFER_KEY_ID"), values.str("CLUSFER_KEY_SCOPES")),
+        ["jwt", "keygen"] => return report(jwt_keygen(values.str("CLUSFER_JWT_OUT"))),
+        ["jwt", "sign"] => return report(jwt_sign(&values)),
         _ => {}
     }
 
@@ -79,6 +81,80 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn report(r: Result<(), String>) -> ExitCode {
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `clusfer jwt keygen <out>`: `<out>.key` (mode 600, never overwritten) and `<out>.pub`.
+fn jwt_keygen(out: &str) -> Result<(), String> {
+    let (private, public) = clusfer_gateway::jwt_keygen()?;
+    let (key, pubf) = (format!("{out}.key"), format!("{out}.pub"));
+    for f in [&key, &pubf] {
+        if std::path::Path::new(f).exists() {
+            return Err(format!("{f} exists; not overwriting it"));
+        }
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(&key).map_err(|e| format!("{key}: {e}"))?, private.as_bytes())
+        .map_err(|e| format!("{key}: {e}"))?;
+    std::fs::write(&pubf, public).map_err(|e| format!("{pubf}: {e}"))?;
+    println!("private key: {key}  (signs tokens: keep it secret, off the gateway)");
+    println!("public key:  {pubf}  (the gateway's --jwt-public-key / CLUSFER_JWT_PUBLIC_KEY)");
+    println!("Make a token: clusfer jwt sign --key {key} --sub <who> --scopes inference");
+    Ok(())
+}
+
+/// `clusfer jwt sign`: print a token for the gateway.
+fn jwt_sign(v: &clyops::Values) -> Result<(), String> {
+    let signer = match (v.str("CLUSFER_JWT_SIGNING_KEY"), v.str("CLUSFER_JWT_SECRET_FILE")) {
+        ("", "") => return Err("give --key (a private key) or --secret-file (HS256)".into()),
+        (k, "") => {
+            let pem = std::fs::read_to_string(k).map_err(|e| format!("reading {k}: {e}"))?;
+            clusfer_gateway::JwtSigner::private_key(&pem).map_err(|e| format!("{k}: {e}"))?
+        }
+        ("", f) => {
+            let secret = std::fs::read(f).map_err(|e| format!("reading {f}: {e}"))?;
+            clusfer_gateway::JwtSigner::secret(secret.trim_ascii()).map_err(|e| format!("{f}: {e}"))?
+        }
+        _ => return Err("give --key or --secret-file, not both".into()),
+    };
+    let sub = v.str("CLUSFER_JWT_SUBJECT").trim();
+    if sub.is_empty() {
+        return Err("give --sub: who the token is for".into());
+    }
+    let mut scopes = Vec::new();
+    for name in v.str("CLUSFER_JWT_SCOPES").split([',', ' ']).filter(|s| !s.is_empty()) {
+        scopes.push(clusfer_gateway::Scope::parse(name).ok_or(format!("unknown scope '{name}' (inference, deploy)"))?);
+    }
+    if scopes.is_empty() {
+        return Err("give --scopes: inference, deploy, or both".into());
+    }
+    let ttl = duration(v, "CLUSFER_JWT_TTL")?.as_secs();
+    if ttl == 0 {
+        return Err("--ttl must be at least a second".into());
+    }
+    let opt = |k: &str| Some(v.str(k).to_string()).filter(|s| !s.is_empty());
+    let claims = clusfer_gateway::Claims {
+        sub: sub.to_string(),
+        scopes,
+        ttl_s: ttl,
+        issuer: opt("CLUSFER_JWT_ISSUER"),
+        audience: opt("CLUSFER_JWT_AUDIENCE"),
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+    println!("{}", signer.sign(&claims, now)?);
+    Ok(())
 }
 
 fn keys_add(id: &str, scopes: &str) -> ExitCode {

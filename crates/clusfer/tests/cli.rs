@@ -805,3 +805,56 @@ async fn production_nats_permissions() {
         );
     }
 }
+
+/// `clusfer jwt keygen` and `jwt sign` make tokens a gateway with only `--jwt-public-key`
+/// accepts, each limited to its scopes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jwt_keygen_and_sign_make_tokens_the_gateway_accepts() {
+    clusfer_worker::install_crypto();
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().join("ops");
+    let prefix = prefix.to_str().unwrap();
+    let o = run(&["jwt", "keygen", prefix], &[]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (key, public) = (format!("{prefix}.key"), format!("{prefix}.pub"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+    fails_with(&run(&["jwt", "keygen", prefix], &[]), "not overwriting");
+    fails_with(&run(&["jwt", "sign", "--key", &public, "--sub", "x"], &[]), "private key");
+    fails_with(&run(&["jwt", "sign", "--key", &key, "--sub", "x", "--scopes", "admin"], &[]), "unknown scope");
+    let sign = |scopes: &str, extra: &[&str]| {
+        let mut args = vec!["jwt", "sign", "--key", &key, "--sub", "ci", "--scopes", scopes];
+        args.extend_from_slice(extra);
+        let o = run(&args, &[]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        stdout(&o).trim().to_string()
+    };
+    let (inference, deploy) = (sign("inference", &["--iss", "ops"]), sign("deploy", &["--iss", "ops"]));
+    let wrong_iss = sign("inference,deploy", &["--iss", "someone-else"]);
+
+    let Some(bin) = nats_bin() else { return };
+    let nats = Nats::start(&bin, "");
+    let api = format!("127.0.0.1:{}", free_port());
+    let gateway = Proc::spawn(
+        &["gateway", "--nats-url", &nats.url(), "--jwt-public-key", &public, "--jwt-issuer", "ops", "--listen", &api],
+        &[],
+    );
+    let base = format!("http://{api}");
+    let models = format!("{base}/v1/models");
+    wait_until("the gateway", || {
+        let url = models.clone();
+        async move { reqwest::get(&url).await.is_ok() }
+    })
+    .await;
+    let deployments = format!("{base}/v1/clusfer/deployments");
+    assert_eq!(get_text(&models, Some(&inference)).await.0, 200);
+    assert_eq!(get_text(&models, Some(&deploy)).await.0, 403, "deploy alone cannot run models");
+    assert_eq!(get_text(&deployments, Some(&deploy)).await.0, 200);
+    assert_eq!(get_text(&deployments, Some(&inference)).await.0, 403);
+    assert_eq!(get_text(&models, Some(&wrong_iss)).await.0, 401);
+    assert_eq!(get_text(&models, None).await.0, 401);
+    let (status, log) = gateway.terminate();
+    assert!(status.success(), "{log}");
+    assert!(!log.contains(&inference), "tokens stay out of the log");
+}

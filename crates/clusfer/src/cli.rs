@@ -67,6 +67,19 @@ pub fn build() -> Cli {
     add.arg("CLUSFER_KEY_ID", "Key id, e.g. vidx-prod", "", "");
     add.opt("CLUSFER_KEY_SCOPES", "scopes", "", "inference", "What the key may do: inference, deploy, or both (inference,deploy)");
 
+    // -- jwt -------------------------------------------------------------------
+    let j = cli.command("jwt", "Make JWTs the gateway accepts, without an identity provider");
+    let kg = j.command("keygen", "Write a new Ed25519 key pair: <out>.key (keep secret) and <out>.pub (for the gateway's --jwt-public-key)");
+    kg.arg("CLUSFER_JWT_OUT", "Path prefix for the two files, e.g. /etc/clusfer/jwt", "", "");
+    let sg = j.command("sign", "Print a signed token");
+    sg.opt("CLUSFER_JWT_SIGNING_KEY", "key", "", "optional", "Private key to sign with (PEM, PKCS#8: Ed25519, P-256 or RSA), e.g. from 'clusfer jwt keygen'").rule("file:readable").group("Signing");
+    sg.opt("CLUSFER_JWT_SECRET_FILE", "secret-file", "", "optional", "Or sign HS256 with the secret in this file (the gateway's --jwt-secret-file)").rule("file:readable").group("Signing");
+    sg.opt("CLUSFER_JWT_SUBJECT", "sub", "", "", "Who the token is for ('sub'); logged as jwt:<sub>").group("Claims");
+    sg.opt("CLUSFER_JWT_SCOPES", "scopes", "", "inference", "What it may do: inference, deploy, or both (inference,deploy)").group("Claims");
+    sg.opt("CLUSFER_JWT_TTL", "ttl", "", "1h", "How long it is valid, e.g. 15m, 12h, 720h").group("Claims");
+    sg.opt("CLUSFER_JWT_ISSUER", "iss", "", "optional", "'iss' claim (match the gateway's --jwt-issuer)").group("Claims");
+    sg.opt("CLUSFER_JWT_AUDIENCE", "aud", "", "optional", "'aud' claim (match the gateway's --jwt-audience)").group("Claims");
+
     // -- status ----------------------------------------------------------------
     let st = cli.command("status", "Show the models, instances and queues in the cluster");
     st.opt("CLUSFER_JSON", "json", "", "flag", "Print JSON instead of tables");

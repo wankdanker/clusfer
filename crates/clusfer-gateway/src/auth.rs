@@ -317,6 +317,119 @@ impl Jwt {
     }
 }
 
+/// Signs JWTs the gateway accepts: `clusfer jwt sign`, for setups without an identity
+/// provider. Holds a private key (Ed25519, P-256 or RSA, PKCS#8 PEM) or an HS256 secret.
+pub struct JwtSigner {
+    key: SignKey,
+}
+
+enum SignKey {
+    Hs256(ring::hmac::Key),
+    Rs256(signature::RsaKeyPair),
+    Es256(signature::EcdsaKeyPair),
+    EdDsa(signature::Ed25519KeyPair),
+}
+
+/// What goes in a token.
+#[derive(Debug, Clone, Default)]
+pub struct Claims {
+    pub sub: String,
+    pub scopes: Vec<Scope>,
+    pub ttl_s: u64,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+}
+
+impl JwtSigner {
+    /// A private key in PEM (`-----BEGIN PRIVATE KEY-----`, PKCS#8), as `clusfer jwt keygen`
+    /// or `openssl genpkey` write it.
+    pub fn private_key(pem: &str) -> Result<JwtSigner, String> {
+        let der =
+            pem_body(pem, "PRIVATE KEY").ok_or("expected a PKCS#8 PEM private key (-----BEGIN PRIVATE KEY-----)")?;
+        let key = if let Ok(k) = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der) {
+            SignKey::EdDsa(k)
+        } else if let Ok(k) = signature::EcdsaKeyPair::from_pkcs8(
+            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &der,
+            &ring::rand::SystemRandom::new(),
+        ) {
+            SignKey::Es256(k)
+        } else if let Ok(k) = signature::RsaKeyPair::from_pkcs8(&der) {
+            SignKey::Rs256(k)
+        } else {
+            return Err("unsupported private key (Ed25519, P-256 or RSA of at least 2048 bits, in PKCS#8)".into());
+        };
+        Ok(JwtSigner { key })
+    }
+
+    /// A shared secret (HS256), at least 32 bytes: the gateway's `--jwt-secret-file`.
+    pub fn secret(secret: &[u8]) -> Result<JwtSigner, String> {
+        if secret.len() < 32 {
+            return Err("an HS256 secret needs at least 32 bytes".into());
+        }
+        Ok(JwtSigner { key: SignKey::Hs256(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret)) })
+    }
+
+    pub fn alg(&self) -> &'static str {
+        match self.key {
+            SignKey::Hs256(_) => "HS256",
+            SignKey::Rs256(_) => "RS256",
+            SignKey::Es256(_) => "ES256",
+            SignKey::EdDsa(_) => "EdDSA",
+        }
+    }
+
+    /// A signed token valid from `now` for `claims.ttl_s` seconds.
+    pub fn sign(&self, claims: &Claims, now: u64) -> Result<String, String> {
+        let mut c = serde_json::json!({
+            "sub": claims.sub,
+            "iat": now,
+            "nbf": now,
+            "exp": now + claims.ttl_s,
+            "scope": claims.scopes.iter().map(|s| s.name()).collect::<Vec<_>>().join(" "),
+        });
+        if let Some(iss) = &claims.issuer {
+            c["iss"] = iss.clone().into();
+        }
+        if let Some(aud) = &claims.audience {
+            c["aud"] = aud.clone().into();
+        }
+        let h = B64.encode(serde_json::json!({"alg": self.alg(), "typ": "JWT"}).to_string());
+        let signed = format!("{h}.{}", B64.encode(c.to_string()));
+        let rng = ring::rand::SystemRandom::new();
+        let sig = match &self.key {
+            SignKey::Hs256(k) => ring::hmac::sign(k, signed.as_bytes()).as_ref().to_vec(),
+            SignKey::EdDsa(k) => k.sign(signed.as_bytes()).as_ref().to_vec(),
+            SignKey::Es256(k) => k.sign(&rng, signed.as_bytes()).map_err(|_| "signing failed")?.as_ref().to_vec(),
+            SignKey::Rs256(k) => {
+                let mut sig = vec![0; k.public().modulus_len()];
+                k.sign(&signature::RSA_PKCS1_SHA256, &rng, signed.as_bytes(), &mut sig)
+                    .map_err(|_| "signing failed")?;
+                sig
+            }
+        };
+        Ok(format!("{signed}.{}", B64.encode(sig)))
+    }
+}
+
+/// A new Ed25519 key pair as PEM: (private PKCS#8, public SPKI for `--jwt-public-key`).
+pub fn jwt_keygen() -> Result<(String, String), String> {
+    use signature::KeyPair;
+    let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .map_err(|_| "cannot generate a key")?;
+    let kp = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| "cannot generate a key")?;
+    // SubjectPublicKeyInfo for Ed25519: the fixed prefix, then the 32-byte key.
+    let mut spki = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    spki.extend_from_slice(kp.public_key().as_ref());
+    Ok((pem_encode("PRIVATE KEY", pkcs8.as_ref()), pem_encode("PUBLIC KEY", &spki)))
+}
+
+fn pem_encode(label: &str, der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+}
+
 /// The DER inside the first PEM block labelled `label`.
 fn pem_body(pem: &str, label: &str) -> Option<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
@@ -506,6 +619,69 @@ mod tests {
             sig
         });
         assert!(jwt.verify(&t, now).unwrap().scopes.has(Scope::Inference));
+    }
+
+    #[test]
+    fn signed_tokens_verify() {
+        let now = 1_800_000_000;
+        let claims = Claims {
+            sub: "ci".into(),
+            scopes: vec![Scope::Deploy],
+            ttl_s: 3600,
+            issuer: Some("ops".into()),
+            audience: Some("clusfer".into()),
+        };
+        // keygen's pair.
+        let (private, public) = jwt_keygen().unwrap();
+        let signer = JwtSigner::private_key(&private).unwrap();
+        assert_eq!(signer.alg(), "EdDSA");
+        let t = signer.sign(&claims, now).unwrap();
+        let jwt = Jwt::public_key(&public).unwrap().issuer(Some("ops".into())).audience(Some("clusfer".into()));
+        let c = jwt.verify(&t, now + 10).unwrap();
+        assert_eq!(c.id, "jwt:ci");
+        assert!(c.scopes.has(Scope::Deploy) && !c.scopes.has(Scope::Inference));
+        assert!(jwt.verify(&t, now + 3600 + 31).unwrap_err().contains("expired"));
+        let other = Jwt::public_key(&jwt_keygen().unwrap().1).unwrap();
+        assert!(other.verify(&t, now).unwrap_err().contains("signature"), "another key pair");
+
+        // HS256 with the gateway's secret.
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let t = JwtSigner::secret(secret).unwrap().sign(&Claims { scopes: vec![], ..claims.clone() }, now).unwrap();
+        let c = Jwt::secret(secret).unwrap().verify(&t, now).unwrap();
+        assert!(!c.scopes.has(Scope::Inference) && !c.scopes.has(Scope::Deploy), "no scopes, no access");
+        assert!(JwtSigner::secret(b"short").is_err());
+        assert!(JwtSigner::private_key(&public).is_err(), "a public key cannot sign");
+    }
+
+    #[test]
+    fn openssl_private_keys_sign() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| std::process::Command::new("openssl").args(args).output();
+        for (alg, args) in [
+            ("EdDSA", &["-algorithm", "ED25519"][..]),
+            ("ES256", &["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"][..]),
+            ("RS256", &["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"][..]),
+        ] {
+            let key = dir.path().join(format!("{alg}.pem"));
+            let mut a = vec!["genpkey"];
+            a.extend_from_slice(args);
+            a.extend(["-out", key.to_str().unwrap()]);
+            let Ok(out) = run(&a) else {
+                eprintln!("skipping: no openssl");
+                return;
+            };
+            assert!(out.status.success(), "{alg}: {}", String::from_utf8_lossy(&out.stderr));
+            let public =
+                String::from_utf8(run(&["pkey", "-in", key.to_str().unwrap(), "-pubout"]).unwrap().stdout).unwrap();
+            let signer = JwtSigner::private_key(&std::fs::read_to_string(&key).unwrap()).unwrap();
+            assert_eq!(signer.alg(), alg);
+            let claims = Claims { sub: "x".into(), scopes: vec![Scope::Inference], ttl_s: 60, ..Default::default() };
+            let t = signer.sign(&claims, now_s()).unwrap();
+            assert!(
+                Jwt::public_key(&public).unwrap().verify(&t, now_s()).unwrap().scopes.has(Scope::Inference),
+                "{alg}"
+            );
+        }
     }
 
     fn hex(s: &str) -> Vec<u8> {

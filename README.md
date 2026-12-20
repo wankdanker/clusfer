@@ -611,6 +611,20 @@ space-separated `scope` claim (or an `scp` array), need `exp`, and are checked a
 `CLUSFER_JWT_ISSUER` and `CLUSFER_JWT_AUDIENCE` when set; the caller shows in logs and as a
 deployment's `updated_by` as `jwt:<sub>`.
 
+**Tokens without an identity provider.** `clusfer jwt` makes a key pair and signs tokens with
+it. The gateway gets only the public key, so it can check tokens but not make them:
+
+```bash
+clusfer jwt keygen /etc/clusfer/jwt      # writes jwt.key (mode 600) and jwt.pub
+clusfer gateway --jwt-public-key /etc/clusfer/jwt.pub --jwt-issuer ops ...
+clusfer jwt sign --key /etc/clusfer/jwt.key --sub ci --scopes deploy --ttl 12h --iss ops
+```
+
+`jwt sign` prints the token; it also takes an existing PKCS#8 private key (Ed25519, P-256 or
+RSA, e.g. from `openssl genpkey`) or `--secret-file` for HS256. Keep the private key off the
+gateway, and give tokens the shortest TTL that works: there is no revocation short of
+replacing the key pair.
+
 ## Metrics
 
 Both commands export Prometheus metrics.

@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-pub use auth::{Auth, Caller, Denied, Jwt, Scope, hash_key};
+pub use auth::{Auth, Caller, Claims, Denied, Jwt, JwtSigner, Scope, hash_key, jwt_keygen};
 pub use metrics::Metrics;
 
 #[derive(Debug, Clone)]

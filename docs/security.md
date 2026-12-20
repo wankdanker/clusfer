@@ -134,6 +134,10 @@ operator credential: give it to people and automation that manage the fleet, nev
 application, and keep inference keys inference-only (the default). Open access
 (`CLUSFER_INSECURE_NO_AUTH`) can never deploy.
 
+With `clusfer jwt keygen`, keep the private key where tokens are issued, never on the gateway
+(it needs only the `.pub`), and sign short-lived tokens: a token stays valid until its `exp`,
+and the only way to revoke tokens early is a new key pair.
+
 A deployer still cannot make a worker do more than its owner allowed. Workers take deployments
 only with `--managed`, and then only:
 
