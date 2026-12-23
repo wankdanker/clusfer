@@ -47,7 +47,7 @@ that runs the gateway or a worker. The newest release's downloads:
 | Debian, Ubuntu / Red Hat, Fedora | `.deb` and `.rpm` on the [release page](https://github.com/wankdanker/clusfer/releases/latest) |
 
 On Linux or macOS, this script picks the right download and installs it in `/usr/local/bin`
-(or `~/.local/bin`); `CLUSFER_VERSION=v0.7.0` pins a release:
+(or `~/.local/bin`); `CLUSFER_VERSION=v0.8.0` pins a release:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wankdanker/clusfer/main/scripts/install.sh | sh
@@ -57,7 +57,7 @@ The packages install `/usr/bin/clusfer`, a `clusfer` user (added to the `video` 
 groups for GPU access), and two systemd units, neither started. Each reads its environment file:
 
 ```bash
-sudo apt install ./clusfer_0.7.0-1_amd64.deb     # or: sudo dnf install ./clusfer-0.7.0-1.x86_64.rpm
+sudo apt install ./clusfer_0.8.0-1_amd64.deb     # or: sudo dnf install ./clusfer-0.8.0-1.x86_64.rpm
 sudoedit /etc/clusfer/worker.env                 # CLUSFER_NATS_URL, CLUSFER_MODEL, ...
 sudo systemctl enable --now clusfer-worker       # or clusfer-gateway, with /etc/clusfer/gateway.env
 ```

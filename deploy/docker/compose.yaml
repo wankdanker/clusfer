@@ -7,7 +7,7 @@
 #
 # The first start downloads llama.cpp and the model into the worker's volume; the model is
 # listed in /v1/models once it answers its health check. Set CLUSFER_IMAGE to pin a release
-# (ghcr.io/wankdanker/clusfer:0.7.0), or build from this checkout with `--build`.
+# (ghcr.io/wankdanker/clusfer:0.8.0), or build from this checkout with `--build`.
 #
 # Workers on other machines join the same cluster with only CLUSFER_NATS_URL pointing here
 # (publish port 4222, and set a NATS user or token outside a test).
