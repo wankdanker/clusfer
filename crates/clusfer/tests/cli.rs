@@ -616,6 +616,9 @@ async fn a_gateway_and_a_worker_serve_a_request() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_nats_permissions() {
+    // Shaped like `openssl rand -hex`, starting like a number: NATS 2.11 can't read such a value from a
+    // variable in nats.conf and exits, so this keeps the shipped config on a NATS that can.
+    const WORKER_PW: &str = "46e8a1b2c3d4e5f60718293a4b5c6d7e";
     clusfer_worker::install_crypto();
     let Some(bin) = nats_bin() else { return };
     let Some(certs) = Certs::make() else { return };
@@ -623,7 +626,7 @@ async fn production_nats_permissions() {
     let tls_dir = format!("{}/", certs.dir.path().display());
     let nats = Nats::with_config(
         &bin,
-        &[("GATEWAY_PASSWORD", "gpw"), ("WORKER_PASSWORD", "wpw"), ("OBSERVER_PASSWORD", "opw")],
+        &[("GATEWAY_PASSWORD", "gpw"), ("WORKER_PASSWORD", WORKER_PW), ("OBSERVER_PASSWORD", "opw")],
         |port, dir| {
             let mut conf = shipped.to_string();
             for (from, to) in [
@@ -676,7 +679,7 @@ async fn production_nats_permissions() {
     .map(String::from)
     .to_vec();
     args.extend(["--data-dir".into(), data.path().display().to_string()]);
-    args.extend(as_user("worker", "wpw"));
+    args.extend(as_user("worker", WORKER_PW));
     let worker = Proc::spawn(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
 
     let api = format!("127.0.0.1:{}", free_port());
@@ -779,7 +782,7 @@ async fn production_nats_permissions() {
     })
     .await;
     // A worker may not write deployments: NATS refuses, and logs it (checked below).
-    let raw = async_nats::ConnectOptions::with_user_and_password("worker".into(), "wpw".into())
+    let raw = async_nats::ConnectOptions::with_user_and_password("worker".into(), WORKER_PW.into())
         .require_tls(true)
         .add_root_certificates(PathBuf::from(&ca))
         .connect(url.as_str())

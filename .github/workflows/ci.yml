@@ -15,7 +15,7 @@ env:
   CARGO_INCREMENTAL: 0
   # Tests that need nats-server fail instead of skipping when it is missing.
   CLUSFER_REQUIRE_NATS: "1"
-  NATS_VERSION: v2.15.3
+  NATS_VERSION: v2.15.4
 
 jobs:
   fmt:

@@ -707,7 +707,7 @@ cargo test --workspace     # integration tests need nats-server on PATH; they sk
 CLUSFER_REQUIRE_NATS=1 cargo test --workspace     # fail instead of skipping
 CLUSFER_E2E_LLAMACPP=1 cargo test -p clusfer --test llamacpp     # real llama.cpp; downloads ~160 MB
 CLUSFER_E2E_WHISPERCPP=~/whisper.cpp cargo test -p clusfer --test whispercpp     # a built whisper.cpp; downloads 78 MB
-./scripts/install-nats-server.sh v2.15.3 /tmp/nats     # prints the directory to add to PATH
+./scripts/install-nats-server.sh v2.15.4 /tmp/nats     # prints the directory to add to PATH
 ./scripts/package.sh x86_64-unknown-linux-musl dist    # a release build, as the release workflow does
 ```
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Download a nats-server release and print the directory holding the binary.
-#   ./scripts/install-nats-server.sh v2.15.3 /tmp/nats >> "$GITHUB_PATH"
+#   ./scripts/install-nats-server.sh v2.15.4 /tmp/nats >> "$GITHUB_PATH"
 set -euo pipefail
 
 version="${1:?usage: $0 VERSION DEST}"
