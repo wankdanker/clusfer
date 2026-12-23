@@ -107,7 +107,9 @@ pub mod limits {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProtoError {
-    #[error("invalid model name '{0}': use 1-128 letters, digits, '-', '_' or '.'")]
+    #[error(
+        "invalid model name '{0}': use 1-128 letters, digits, '-', '_', '.' or '/' (not at either end, not two '/' in a row)"
+    )]
     InvalidModel(String),
     #[error("missing header {0}")]
     MissingHeader(&'static str),
@@ -115,17 +117,24 @@ pub enum ProtoError {
     InvalidHeader(&'static str, String),
 }
 
-/// Check a public model name. Names become subject tokens and consumer names.
+/// Check a public model name. Names become subject tokens and consumer names (through
+/// [`model_token`]). A `/` is allowed between parts, so an OpenRouter or Hugging Face name such
+/// as `qwen/qwen3-8b` can be served as it is.
 pub fn validate_model(model: &str) -> Result<(), ProtoError> {
     let ok = !model.is_empty()
         && model.len() <= 128
-        && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        && !model.starts_with('/')
+        && !model.ends_with('/')
+        && !model.contains("//");
     if ok { Ok(()) } else { Err(ProtoError::InvalidModel(model.to_string())) }
 }
 
-/// A model name as one subject token: `.` (a token separator in NATS) becomes `~`.
+/// A model name as one subject token, also usable in a consumer name: `.` (a token separator
+/// in NATS) becomes `~` and `/` (refused in consumer names) becomes `+`. Neither replacement
+/// can appear in a name, so distinct names keep distinct tokens.
 pub fn model_token(model: &str) -> String {
-    model.replace('.', "~")
+    model.replace('.', "~").replace('/', "+")
 }
 
 /// The subject jobs for `model` are published on.
@@ -504,6 +513,14 @@ mod tests {
         assert!(validate_model(&"x".repeat(129)).is_err());
         assert_eq!(job_subject("qwen3.5"), "jobs.qwen3~5");
         assert_eq!(consumer_name("qwen3.5"), "w-qwen3~5");
+        assert!(validate_model("qwen/qwen3-8b").is_ok());
+        assert!(validate_model("meta-llama/llama-3.1-8b-instruct").is_ok());
+        for bad in ["/qwen", "qwen/", "qwen//x", "/"] {
+            assert!(validate_model(bad).is_err(), "{bad}");
+        }
+        assert_eq!(job_subject("qwen/qwen3.5-9b"), "jobs.qwen+qwen3~5-9b");
+        assert_eq!(consumer_name("qwen/qwen3.5-9b"), "w-qwen+qwen3~5-9b");
+        assert_eq!(pin_consumer_name("a/b", "00ff"), "p-a+b-00ff");
     }
 
     #[test]

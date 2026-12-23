@@ -377,6 +377,27 @@ async fn request_round_trip_and_metering() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_name_with_a_slash_is_served_as_it_is() {
+    setup();
+    let Some(server) = nats() else { return };
+    let name = "acme/tiny-1.5";
+    let engine = stub(Mode::Ok, "a").await;
+    let _w = worker(&server.url(), name, "host-a/acme/tiny-1.5/0", &engine, 2, Duration::from_secs(30)).await;
+    wait_for_consumer(&server.url(), name).await;
+    let gw = gateway(&server.url(), |_| {}).await;
+    wait_for_model(&gw, name).await;
+
+    let (status, _, body) = chat(&gw, name, Some(KEY)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["model"], name);
+
+    let one = reqwest::Client::new().get(format!("{}/v1/models/{name}", gw.url)).bearer_auth(KEY).send().await.unwrap();
+    assert_eq!(one.status(), 200);
+    let one: Value = one.json().await.unwrap();
+    assert_eq!(one["id"], name, "{one}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_overflow_tier_waits_until_the_queue_ages_or_no_primary_is_left() {
     use clusfer_worker::overflow::Overflow;
     setup();

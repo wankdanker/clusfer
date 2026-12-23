@@ -191,7 +191,8 @@ environment (the CLYOPS rule).
 
 ### Model specs
 
-`--model name[=source][,key=value...]`. `name` is the public model name; `source` is a Hugging Face
+`--model name[=source][,key=value...]`. `name` is the public model name: up to 128 letters, digits,
+`-`, `_`, `.` and `/` (not at either end), so a slug such as `qwen/qwen3-8b` works as it is. `source` is a Hugging Face
 repo (`org/repo`, or `org/repo:quant` for GGUF), a local `.gguf` file, or a URL; for whisper.cpp,
 a `ggml-*.bin` file, URL or `org/repo/ggml-*.bin` on Hugging Face. For `external` and `remote`,
 the source is the server's own name for the model, and requests are sent with it: a llama.cpp
@@ -287,6 +288,10 @@ request is sent with that name.
 # OpenRouter
 export OPENROUTER_API_KEY=sk-or-...
 clusfer worker --model 'qwen=qwen/qwen3-235b-a22b,engine=remote,url=https://openrouter.ai/api/v1,key-env=OPENROUTER_API_KEY,header=X-Title=clusfer'
+
+# The same, served under OpenRouter's own name: callers that sent requests straight to OpenRouter
+# keep their model names, and only the base URL and key change
+clusfer worker --model 'qwen/qwen3-235b-a22b,engine=remote,url=https://openrouter.ai/api/v1,key-env=OPENROUTER_API_KEY'
 
 # Vertex AI, with Google's credentials (see below)
 export CLUSFER_VAR_PROJECT=my-project

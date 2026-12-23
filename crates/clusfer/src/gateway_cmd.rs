@@ -29,9 +29,9 @@ pub async fn run(v: &Values) -> Result<(), String> {
         "" => format!("gw-{}", ulid::Ulid::new().to_string().to_lowercase()),
         s => s.to_string(),
     };
-    clusfer_proto::validate_model(&id).map_err(|_| format!("--gateway-id '{id}': use letters, digits, '-' or '_'"))?;
-    if id.contains('.') {
-        return Err(format!("--gateway-id '{id}' must not contain '.'"));
+    // One subject token (replies.<id>.>) and part of a consumer name.
+    if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return Err(format!("--gateway-id '{id}': use letters, digits, '-' or '_'"));
     }
     let mut cfg = Config::new(id, auth);
     cfg.request_timeout = crate::duration(v, "CLUSFER_REQUEST_TIMEOUT")?;

@@ -285,6 +285,14 @@ mod tests {
     }
 
     #[test]
+    fn a_name_may_be_a_slug() {
+        let s = parse("qwen/qwen3-8b,engine=remote,url=https://openrouter.ai/api/v1,key-env=K").unwrap();
+        assert_eq!(s.name, "qwen/qwen3-8b");
+        assert_eq!(s.source, None);
+        assert!(parse("/qwen=x").is_err());
+    }
+
+    #[test]
     fn errors() {
         assert!(parse("bad name=x").is_err());
         assert!(parse("q=r,colour=blue").is_err());
