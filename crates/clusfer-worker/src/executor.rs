@@ -82,6 +82,8 @@ pub struct HttpEngine {
     /// `base` already ends in the API version (`https://openrouter.ai/api/v1`): drop the
     /// job path's leading `/v1`.
     api_base: bool,
+    /// How to reshape requests for endpoints whose API differs from OpenAI's (`request-map=`).
+    request_map: Option<std::sync::Arc<crate::request_map::RequestMap>>,
 }
 
 impl HttpEngine {
@@ -99,6 +101,7 @@ impl HttpEngine {
             translate_at: None,
             headers: Vec::new(),
             api_base: false,
+            request_map: None,
         }
     }
 
@@ -119,6 +122,27 @@ impl HttpEngine {
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.headers = headers;
         self
+    }
+
+    /// Reshape requests as `map` says before sending them.
+    pub fn with_request_map(mut self, map: crate::request_map::RequestMap) -> Self {
+        self.request_map = Some(std::sync::Arc::new(map));
+        self
+    }
+
+    /// The name the engine knows a job's model by: its rename, if it has one.
+    fn engine_name(&self, job: &Job) -> String {
+        let model = match job.model.as_str() {
+            "" => serde_json::from_slice::<serde_json::Value>(&job.body)
+                .ok()
+                .and_then(|v| v["model"].as_str().map(str::to_string))
+                .unwrap_or_default(),
+            m => m.to_string(),
+        };
+        match self.adapters.get(&model).and_then(|f| f["model"].as_str()) {
+            Some(renamed) => renamed.to_string(),
+            None => model,
+        }
     }
 
     /// `base` is an API root that includes the version, such as `https://openrouter.ai/api/v1`:
@@ -192,8 +216,18 @@ impl HttpEngine {
         {
             let timeout = job.remaining().ok_or(ExecError::Deadline)?;
             let started = Instant::now();
-            let (path, body) = self.request(job);
-            let mut req = self.client.post(self.url(&path)).header("content-type", &job.content_type).body(body);
+            let (mut path, mut body) = self.request(job);
+            let mut content_type = job.content_type.clone();
+            if let Some(map) = &self.request_map
+                && let Some(reshaped) = map.apply(&job.path, &content_type, &body, &self.engine_name(job)).await
+            {
+                match reshaped {
+                    Ok(r) => (path, content_type, body) = (r.path, r.content_type, r.body),
+                    // The request does not fit the map: the caller's mistake, not worth a retry.
+                    Err(e) => return Ok(invalid_request(&format!("request-map: {e}"), started)),
+                }
+            }
+            let mut req = self.client.post(self.url(&path)).header("content-type", content_type).body(body);
             for (name, value) in &self.headers {
                 req = req.header(name, value);
             }
@@ -225,6 +259,17 @@ impl HttpEngine {
             };
             Ok(Response { status, content_type, body, started })
         }
+    }
+}
+
+/// A 400 in OpenAI's error shape.
+fn invalid_request(message: &str, started: Instant) -> Response {
+    let body = serde_json::json!({"error": {"message": message, "type": "invalid_request_error"}});
+    Response {
+        status: 400,
+        content_type: "application/json".into(),
+        body: Body::Whole(Bytes::from(body.to_string())),
+        started,
     }
 }
 

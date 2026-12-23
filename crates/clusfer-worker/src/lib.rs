@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod overflow;
 pub mod process;
 pub mod pull;
+pub mod request_map;
 pub mod spec;
 
 pub use executor::{Body, ExecError, Executor, HttpEngine, Response};

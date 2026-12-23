@@ -544,6 +544,10 @@ pub fn start(
         if p.kind == Kind::WhisperCpp {
             engine = engine.with_translate_at(whispercpp::PATH);
         }
+        if let Some(path) = s.get("request-map") {
+            let map = crate::request_map::RequestMap::load(path).map_err(|e| format!("model '{}': {e}", s.name))?;
+            engine = engine.with_request_map(map);
+        }
         let executor: Arc<dyn crate::Executor> = match remote_setup {
             Some((r, health)) => {
                 Arc::new(remote::RemoteEngine::new(engine.api_base().with_headers(r.headers), r.credential, health))

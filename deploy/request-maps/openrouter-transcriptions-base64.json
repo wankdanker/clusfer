@@ -1,0 +1,15 @@
+{
+  "transcriptions": {
+    "body": {
+      "model": "$model",
+      "input_audio": {"data": "$file.base64", "format": "$file.ext"},
+      "language": "$language",
+      "prompt": "$prompt",
+      "temperature": "$temperature:number",
+      "response_format": "$response_format",
+      "timestamp_granularities": "$timestamp_granularities",
+      "diarize": "$diarize:bool",
+      "keyterms": "$keyterms"
+    }
+  }
+}

@@ -39,6 +39,7 @@ pub const KEYS: &[&str] = &[
     "allow-env",
     "tier",
     "overflow-after",
+    "request-map",
 ];
 
 /// A LoRA adapter served on top of a model, under its own public name.

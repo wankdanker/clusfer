@@ -224,6 +224,7 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `allow-env` | `remote`: more variables `url` and `header` may use as `${NAME}`, joined by `+` | `CLUSFER_VAR_*` only |
 | `tier` | `overflow`: take jobs only when the model's other instances cannot keep up | |
 | `overflow-after` | `tier=overflow`: how long the oldest job may wait before this instance takes jobs | `10s` |
+| `request-map` | A JSON file saying how to reshape requests for a server whose API differs from OpenAI's (see [Request maps](#request-maps)) | |
 
 Engines and how the worker gets them:
 
@@ -327,7 +328,8 @@ expire.
 
 **Behavior.**
 - *Model names.* The name is changed in JSON bodies (chat, completions, embeddings); speech to
-  text forms are sent as they are, so for those use the remote's name as yours.
+  text forms are sent as they are, so for those use the remote's name as yours, or reshape them
+  with a [request map](#request-maps), whose `$model` is the remote's name.
 - *Endpoints.* A remote is not probed (the probes could cost money), so it is listed for chat
   unless `endpoints=` says more, such as `endpoints=chat+embeddings`.
 - *Errors.* A 401 or 403 stops the instance taking jobs for a minute (the registry shows it
@@ -377,6 +379,48 @@ Engine output goes to the log under `clusfer::engine`; quieten it with
 
 A public model name stands for one quality level. Serve the same name from different engines or
 quantizations only when they have been checked to answer alike.
+
+### Request maps
+
+Some servers speak OpenAI's API with differences: other field names, the audio as base64 JSON
+instead of a form, settings every request should carry. `request-map=PATH` names a JSON file,
+keyed by endpoint (`chat`, `completions`, `embeddings`, `responses`, `rerank`, `transcriptions`,
+`translations`, `systemone`), that says what to send instead. It works with any engine and is
+read once at start; a bad file is a startup error. Deployments cannot set it.
+
+Each entry may have:
+
+| Key | What it does |
+|---|---|
+| `body` | The body to send, as a template (below). The request is sent as JSON. |
+| `defaults` | Fields added to a JSON body where the request has none (inside objects too). |
+| `override` | Fields set in a JSON body whatever the request said (inside objects too). |
+| `path` | Another path to send it to. |
+
+In a `body` template, a string that is a whole reference is replaced:
+
+| Reference | Is |
+|---|---|
+| `$name` | The request's field: a JSON field, or a form's text field (repeated fields, and `name[]`, become a list) |
+| `$model` | The model's name at the engine (the spec's source for a remote) |
+| `$name.base64`, `.ext`, `.name`, `.type`, `.size` | The uploaded file in form field `name`: its bytes in base64, its format (`wav`, `mp3`, from the file name or its type), file name, content type, size |
+| `...:number`, `:int`, `:bool`, `:json`, `:string` | Converted (form fields are text) |
+
+A reference to something the request lacks drops that member, and an object or list left empty
+by that is dropped too. Other values are sent as written; `$$` starts a string that begins with
+`$`. A request that does not fit the map (a field that is not a number, a body that is neither
+JSON nor a form) is answered 400 and not retried. Endpoints without an entry go through unchanged.
+
+Two maps ship in `deploy/request-maps/`:
+
+```bash
+# Pin OpenRouter's hosts and reasoning for every caller, not only those who send them
+clusfer worker --model 'qwen/qwen4-35b-a3b,engine=remote,url=https://openrouter.ai/api/v1,key-file=/etc/clusfer/openrouter.key,request-map=deploy/request-maps/openrouter-pinned-hosts.json'
+
+# Speech to text with the audio as base64 JSON (OpenRouter takes forms up to 25 MB; JSON goes
+# past that on its OpenAI and Groq hosts). A remote is not probed, so say what it answers.
+clusfer worker --model 'openai/whisper-large-v3-turbo,engine=remote,url=https://openrouter.ai/api/v1,key-file=/etc/clusfer/openrouter.key,endpoints=transcriptions,request-map=deploy/request-maps/openrouter-transcriptions-base64.json'
+```
 
 ## The API
 

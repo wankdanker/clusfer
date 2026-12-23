@@ -30,7 +30,24 @@ async fn provider() -> String {
         assert!(body.contains("grant_type=refresh_token"), "{body}");
         axum::Json(serde_json::json!({"access_token": "ya29.from-google", "expires_in": 3600}))
     });
-    let app = axum::Router::new().route("/api/v1/chat/completions", chat).route("/token", token);
+    // Speech to text the way OpenRouter takes it: JSON with the audio in base64.
+    let stt = post(|headers: HeaderMap, body: Bytes| async move {
+        let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": format!("not JSON ({ct})")})));
+        };
+        use base64::Engine as _;
+        let audio = base64::engine::general_purpose::STANDARD
+            .decode(v["input_audio"]["data"].as_str().unwrap_or(""))
+            .unwrap_or_default();
+        let text =
+            format!("{} as {}", String::from_utf8_lossy(&audio), v["input_audio"]["format"].as_str().unwrap_or("?"));
+        (StatusCode::OK, axum::Json(serde_json::json!({"text": text, "model": v["model"], "language": v["language"]})))
+    });
+    let app = axum::Router::new()
+        .route("/api/v1/chat/completions", chat)
+        .route("/api/v1/audio/transcriptions", stt)
+        .route("/token", token);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -151,6 +168,88 @@ async fn google_credentials_become_bearer_tokens() {
     assert_eq!(instances[0].slots, 4);
     let v = tokio::time::timeout(Duration::from_secs(5), answer(&instances[0], "vertex")).await.unwrap().unwrap();
     assert_eq!(v["model"], "google/gemini-2.5-flash");
+}
+
+#[tokio::test]
+async fn a_request_map_turns_an_upload_into_the_remotes_json() {
+    clusfer_worker::install_crypto();
+    let url = provider().await;
+    unsafe { std::env::set_var("REMOTE_T4_KEY", "sk-remote") };
+    let dir = tempfile::tempdir().unwrap();
+    let map = dir.path().join("map.json");
+    std::fs::write(
+        &map,
+        r#"{"transcriptions": {"body": {"model": "$model", "input_audio": {"data": "$file.base64", "format": "$file.ext"}, "language": "$language"}}}"#,
+    )
+    .unwrap();
+    let (instances, infos) = start(&format!(
+        "stt=openai/whisper-large-v3-turbo,engine=remote,url={url}/api/v1,key-env=REMOTE_T4_KEY,\
+         endpoints=transcriptions,request-map={}",
+        map.display()
+    ));
+    assert_eq!(infos[0][0].endpoints, Some(["transcriptions".to_string()].into()));
+    let upload = |extra: &str| {
+        let body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt\r\n{extra}\
+             --b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hello.mp3\"\r\n\
+             Content-Type: audio/mpeg\r\n\r\nhello\r\n--b--\r\n"
+        );
+        clusfer_proto::Job {
+            path: "/v1/audio/transcriptions".into(),
+            content_type: "multipart/form-data; boundary=b".into(),
+            body: Bytes::from(body),
+            ..job("stt")
+        }
+    };
+    let resp = instances[0]
+        .executor
+        .run(&upload("--b\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"))
+        .await
+        .unwrap();
+    let Body::Whole(b) = resp.body else { panic!("a stream") };
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(resp.status, 200, "{v}");
+    assert_eq!(v["text"], "hello as mp3");
+    assert_eq!(v["model"], "openai/whisper-large-v3-turbo");
+    assert_eq!(v["language"], "en");
+
+    // A request that does not fit the map is the caller's error: a 400, not a retry.
+    let mut bad = upload("");
+    bad.content_type = "text/plain".into();
+    let resp = instances[0].executor.run(&bad).await.unwrap();
+    assert_eq!(resp.status, 400);
+    let Body::Whole(b) = resp.body else { panic!("a stream") };
+    assert!(String::from_utf8_lossy(&b).contains("request-map"));
+
+    // Chat has no entry, so it goes through as before.
+    assert_eq!(answer(&instances[0], "stt").await.unwrap()["model"], "openai/whisper-large-v3-turbo");
+}
+
+#[test]
+fn a_bad_request_map_fails_at_start() {
+    let hw = Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 4, mem_mib: 8192 };
+    let dir = tempfile::tempdir().unwrap();
+    let map = dir.path().join("map.json");
+    std::fs::write(&map, r#"{"speech": {}}"#).unwrap();
+    let settings = Settings {
+        data_dir: "/nonexistent".into(),
+        hf_home: "/nonexistent/hf".into(),
+        llama_server: None,
+        vllm: None,
+        whisper_server: None,
+        worker_name: "box".into(),
+    };
+    let stop = CancellationToken::new();
+    for (file, says) in
+        [(map.display().to_string(), "not an endpoint"), ("/nonexistent/map.json".into(), "/nonexistent")]
+    {
+        let specs = vec![parse(&format!("m,engine=remote,url=https://x/v1,request-map={file}")).unwrap()];
+        let plans = engine::plan(&specs, &hw).unwrap();
+        let Err(e) = engine::start(&specs, &plans, &hw, &Programs::default(), &settings, &stop, &stop) else {
+            panic!("started with {file}")
+        };
+        assert!(e.contains("model 'm'") && e.contains(says), "{e}");
+    }
 }
 
 #[test]
