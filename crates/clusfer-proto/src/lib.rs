@@ -108,7 +108,7 @@ pub mod limits {
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProtoError {
     #[error(
-        "invalid model name '{0}': use 1-128 letters, digits, '-', '_', '.' or '/' (not at either end, not two '/' in a row)"
+        "invalid model name '{0}': use 1-128 letters, digits, '-', '_', '.' or '/' (not at either end, not two '/' in a row, no part that is '.' or '..')"
     )]
     InvalidModel(String),
     #[error("missing header {0}")]
@@ -126,7 +126,8 @@ pub fn validate_model(model: &str) -> Result<(), ProtoError> {
         && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
         && !model.starts_with('/')
         && !model.ends_with('/')
-        && !model.contains("//");
+        && !model.contains("//")
+        && !model.split('/').any(|part| part == "." || part == "..");
     if ok { Ok(()) } else { Err(ProtoError::InvalidModel(model.to_string())) }
 }
 
@@ -515,7 +516,7 @@ mod tests {
         assert_eq!(consumer_name("qwen3.5"), "w-qwen3~5");
         assert!(validate_model("qwen/qwen3-8b").is_ok());
         assert!(validate_model("meta-llama/llama-3.1-8b-instruct").is_ok());
-        for bad in ["/qwen", "qwen/", "qwen//x", "/"] {
+        for bad in ["/qwen", "qwen/", "qwen//x", "/", "..", ".", "a/../b", "./x", "x/.."] {
             assert!(validate_model(bad).is_err(), "{bad}");
         }
         assert_eq!(job_subject("qwen/qwen3.5-9b"), "jobs.qwen+qwen3~5-9b");

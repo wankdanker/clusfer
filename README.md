@@ -392,29 +392,39 @@ Each entry may have:
 
 | Key | What it does |
 |---|---|
-| `body` | The body to send, as a template (below). The request is sent as JSON. |
-| `defaults` | Fields added to a JSON body where the request has none (inside objects too). |
-| `override` | Fields set in a JSON body whatever the request said (inside objects too). |
+| `body` | The body to send, as a template (below). The request is sent as JSON, with only the fields the template names. |
+| `strip` | Fields removed from a JSON body: `["models", "provider.only"]` (a dot reaches inside an object). |
+| `defaults` | Fields added to a JSON body where the request has none (inside objects too). The caller's own value wins, so defaults are a convenience, not a control. |
+| `override` | Fields set in a JSON body, each replacing whatever the caller sent under that name. |
 | `path` | Another path to send it to. |
+| `max_bytes` | The largest request the entry takes, in bytes (default 25 MiB); larger ones get a 413. Reshaping copies a request a few times over (base64 adds a third), so keep it near what the upstream accepts. |
+
+Without a map, a remote gets every field the caller sends, including the provider's own
+options (OpenRouter's `models` fallbacks, `plugins`, `provider`), billed to your key. A `body`
+template, or `strip` plus `override`, is what limits that. The order is: template (or the
+request as sent), then `strip`, `defaults`, `override`, and last the worker's own fields (a
+LoRA selection, whisper.cpp's translate flag), which a map cannot remove.
 
 In a `body` template, a string that is a whole reference is replaced:
 
 | Reference | Is |
 |---|---|
-| `$name` | The request's field: a JSON field, or a form's text field (repeated fields, and `name[]`, become a list) |
+| `$name` | The request's field: a JSON field, or a form's text field (repeated fields, and `name[]`, become a list). It must be a single value or a list of them; an object needs `:json` |
 | `$model` | The model's name at the engine (the spec's source for a remote) |
 | `$name.base64`, `.ext`, `.name`, `.type`, `.size` | The uploaded file in form field `name`: its bytes in base64, its format (`wav`, `mp3`, from the file name or its type), file name, content type, size |
 | `...:number`, `:int`, `:bool`, `:json`, `:string` | Converted (form fields are text) |
 
 A reference to something the request lacks drops that member, and an object or list left empty
 by that is dropped too. Other values are sent as written; `$$` starts a string that begins with
-`$`. A request that does not fit the map (a field that is not a number, a body that is neither
-JSON nor a form) is answered 400 and not retried. Endpoints without an entry go through unchanged.
+`$`. A request that does not fit the map (a field that is not a number, an object where a value
+belongs, a body that is neither JSON nor a form) is answered 400 and not retried; the message
+repeats at most 64 characters of the caller's value. Endpoints without an entry go through unchanged.
 
 Two maps ship in `deploy/request-maps/`:
 
 ```bash
-# Pin OpenRouter's hosts and reasoning for every caller, not only those who send them
+# Pin OpenRouter's hosts for every caller (override), drop its fallback models, plugins, route
+# and preset (strip), and use medium reasoning unless the caller asks otherwise (defaults)
 clusfer worker --model 'qwen/qwen4-35b-a3b,engine=remote,url=https://openrouter.ai/api/v1,key-file=/etc/clusfer/openrouter.key,request-map=deploy/request-maps/openrouter-pinned-hosts.json'
 
 # Speech to text with the audio as base64 JSON (OpenRouter takes forms up to 25 MB; JSON goes

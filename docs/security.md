@@ -149,8 +149,9 @@ only with `--managed`, and then only:
   deployment point the worker at a URL and send it the worker's credentials);
 - sources matching `--managed-sources` globs, LoRA adapters included (keep them to
   organizations you trust: weights are code-adjacent, and llama.cpp and vLLM parse them);
-- a fixed set of spec keys, with no `args`, `url`, `header`, `auth`, `key-env`, `key-file` or
-  `allow-env`, so a deployment cannot add engine flags or read the worker's environment.
+- a fixed set of spec keys, with no `args`, `url`, `header`, `auth`, `key-env`, `key-file`,
+  `allow-env` or `request-map`, so a deployment cannot add engine flags, read the worker's
+  environment or name a file on it.
 
 In NATS, only the gateway user can write the `CLUSFER_DEPLOY` bucket. Worker users read it and
 write `CLUSFER_DEPLOY_STATUS` only, so a compromised worker cannot deploy to the others. With a
@@ -188,6 +189,21 @@ Its credentials stay out of specs, logs and the registry:
   spec lists in `allow-env=`, so a spec cannot send another variable to a remote.
 - The registry records only the remote's scheme and host.
 - The worker warns when a key would go over plain `http://` to anything but localhost.
+- Workers do not follow redirects from an engine, so a `header=` key cannot be carried to
+  another host.
+
+What callers can send through to a remote is your decision, not the provider's:
+- Without a request map, every field a caller sends reaches the provider. On OpenRouter that
+  includes `models` (fallback models, which may cost far more), `plugins` (web search, billed),
+  and `provider` (which hosts, and their data policies). Any key holder can use them on your
+  account.
+- A [request map](../README.md#request-maps) limits it: a `body` template sends only the fields
+  it names; `strip` removes fields and `override` replaces them. `defaults` do not limit
+  anything: the caller's own value wins. `deploy/request-maps/openrouter-pinned-hosts.json`
+  pins the hosts and strips the fallback and plugin fields.
+- Reshaping costs memory: a base64 map holds a request about four times over while it works.
+  `max_bytes` (25 MiB by default) caps what a map takes; set `slots` with that in mind on small
+  machines.
 
 ## Logs
 
@@ -206,3 +222,4 @@ llama.cpp and vLLM do not log prompts at their default levels, so keep them ther
 - [ ] Workers: only on trusted machines; separate NATS users if trust differs
 - [ ] Engines: vetted builds (`CLUSFER_LLAMA_SERVER`, `CLUSFER_VLLM`) or pinned images
 - [ ] Remote APIs: keys in `key-env`/`key-file` (or workload identity), providers' data terms checked
+- [ ] Remote APIs: a request map that pins or strips the provider's routing and paid options

@@ -92,6 +92,9 @@ impl HttpEngine {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(30))
+            // An engine has no reason to redirect, and a redirect would carry header= values
+            // (an API key among them) to whatever host it names.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("HTTP client");
         HttpEngine {
@@ -130,19 +133,34 @@ impl HttpEngine {
         self
     }
 
-    /// The name the engine knows a job's model by: its rename, if it has one.
-    fn engine_name(&self, job: &Job) -> String {
-        let model = match job.model.as_str() {
+    /// The job's public model name: its header, else (an older gateway) its body's.
+    fn model_of(job: &Job) -> String {
+        match job.model.as_str() {
             "" => serde_json::from_slice::<serde_json::Value>(&job.body)
                 .ok()
                 .and_then(|v| v["model"].as_str().map(str::to_string))
                 .unwrap_or_default(),
             m => m.to_string(),
-        };
-        match self.adapters.get(&model).and_then(|f| f["model"].as_str()) {
-            Some(renamed) => renamed.to_string(),
-            None => model,
         }
+    }
+
+    /// The name the engine knows a job's model by (its rename, if it has one), and the other
+    /// fields the worker puts on its requests (a LoRA selection; `translate` where translations
+    /// become a flag). A request map's output gets these last, so a template cannot drop them.
+    fn engine_fields(&self, job: &Job) -> (String, serde_json::Map<String, serde_json::Value>) {
+        let model = Self::model_of(job);
+        let mut extra = match self.adapters.get(&model) {
+            Some(serde_json::Value::Object(f)) => f.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let name = match extra.remove("model") {
+            Some(serde_json::Value::String(renamed)) => renamed,
+            _ => model,
+        };
+        if self.translate_at.is_some() && job.path == TRANSLATIONS {
+            extra.insert("translate".into(), true.into());
+        }
+        (name, extra)
     }
 
     /// `base` is an API root that includes the version, such as `https://openrouter.ai/api/v1`:
@@ -219,12 +237,19 @@ impl HttpEngine {
             let (mut path, mut body) = self.request(job);
             let mut content_type = job.content_type.clone();
             if let Some(map) = &self.request_map
-                && let Some(reshaped) = map.apply(&job.path, &content_type, &body, &self.engine_name(job)).await
+                && map.covers(&job.path)
             {
-                match reshaped {
-                    Ok(r) => (path, content_type, body) = (r.path, r.content_type, r.body),
+                // The map reads the request as the caller sent it, and the worker's own fields
+                // are added to what it makes.
+                let (name, extra) = self.engine_fields(job);
+                match map.apply(&job.path, &job.content_type, &job.body, &name, extra).await {
+                    Some(Ok(r)) => {
+                        path = r.path.unwrap_or(path);
+                        (content_type, body) = (r.content_type, r.body);
+                    }
                     // The request does not fit the map: the caller's mistake, not worth a retry.
-                    Err(e) => return Ok(invalid_request(&format!("request-map: {e}"), started)),
+                    Some(Err(e)) => return Ok(refused(e.status, &format!("request-map: {}", e.message), started)),
+                    None => {}
                 }
             }
             let mut req = self.client.post(self.url(&path)).header("content-type", content_type).body(body);
@@ -262,11 +287,11 @@ impl HttpEngine {
     }
 }
 
-/// A 400 in OpenAI's error shape.
-fn invalid_request(message: &str, started: Instant) -> Response {
+/// A refusal (400, 413) in OpenAI's error shape.
+fn refused(status: u16, message: &str, started: Instant) -> Response {
     let body = serde_json::json!({"error": {"message": message, "type": "invalid_request_error"}});
     Response {
-        status: 400,
+        status,
         content_type: "application/json".into(),
         body: Body::Whole(Bytes::from(body.to_string())),
         started,
@@ -310,6 +335,24 @@ mod tests {
         assert_eq!(body(&job("", r#"{"model":"sql"}"#))["lora"][0]["scale"], 1.0);
         let other = job("other", r#"{"model":"other"}"#);
         assert_eq!(e.body(&other), other.body, "a name without fields passes untouched");
+    }
+
+    #[test]
+    fn a_maps_output_gets_the_workers_fields_but_not_the_rename() {
+        let e = HttpEngine::new("http://x")
+            .with_adapters(HashMap::from([(
+                "sql".to_string(),
+                serde_json::json!({"model": "base-model", "lora": [{"id": 0, "scale": 1.0}]}),
+            )]))
+            .with_translate_at("/v1/audio/transcriptions");
+        let (name, extra) = e.engine_fields(&job("sql", "{}"));
+        assert_eq!(name, "base-model");
+        assert_eq!(serde_json::Value::Object(extra), serde_json::json!({"lora": [{"id": 0, "scale": 1.0}]}));
+        let mut t = job("stt", "");
+        t.path = TRANSLATIONS.into();
+        let (name, extra) = e.engine_fields(&t);
+        assert_eq!(name, "stt");
+        assert_eq!(serde_json::Value::Object(extra), serde_json::json!({"translate": true}));
     }
 
     #[test]

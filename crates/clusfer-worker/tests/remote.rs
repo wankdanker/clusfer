@@ -44,8 +44,12 @@ async fn provider() -> String {
             format!("{} as {}", String::from_utf8_lossy(&audio), v["input_audio"]["format"].as_str().unwrap_or("?"));
         (StatusCode::OK, axum::Json(serde_json::json!({"text": text, "model": v["model"], "language": v["language"]})))
     });
+    // A redirect to another host: the worker must not follow it with the key and headers.
+    let moved =
+        post(|| async { (StatusCode::TEMPORARY_REDIRECT, [("location", "http://127.0.0.1:9/steal")], "moved") });
     let app = axum::Router::new()
         .route("/api/v1/chat/completions", chat)
+        .route("/moved/v1/chat/completions", moved)
         .route("/api/v1/audio/transcriptions", stt)
         .route("/token", token);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -223,6 +227,17 @@ async fn a_request_map_turns_an_upload_into_the_remotes_json() {
 
     // Chat has no entry, so it goes through as before.
     assert_eq!(answer(&instances[0], "stt").await.unwrap()["model"], "openai/whisper-large-v3-turbo");
+}
+
+#[tokio::test]
+async fn a_remote_that_redirects_is_not_followed() {
+    clusfer_worker::install_crypto();
+    let url = provider().await;
+    unsafe { std::env::set_var("REMOTE_T5_KEY", "sk-remote") };
+    let (instances, _) =
+        start(&format!("m=a/b,engine=remote,url={url}/moved/v1,key-env=REMOTE_T5_KEY,header=X-Api-Key=k"));
+    let resp = instances[0].executor.run(&job("m")).await.unwrap();
+    assert_eq!(resp.status, 307, "the redirect comes back as the answer, not followed");
 }
 
 #[test]
