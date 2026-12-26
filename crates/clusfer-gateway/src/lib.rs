@@ -865,7 +865,13 @@ async fn models(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Response 
         return denied(d);
     }
     let data: Vec<_> = gw.model_summaries().values().filter(|m| m.healthy > 0).map(model_object).collect();
-    axum::Json(serde_json::json!({ "object": "list", "data": data })).into_response()
+    // OpenAI's list shape: the whole list in one page.
+    let first_id = data.first().map(|m| m["id"].clone()).unwrap_or(serde_json::Value::Null);
+    let last_id = data.last().map(|m| m["id"].clone()).unwrap_or(serde_json::Value::Null);
+    axum::Json(serde_json::json!({
+        "object": "list", "data": data, "first_id": first_id, "last_id": last_id, "has_more": false,
+    }))
+    .into_response()
 }
 
 async fn model(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
