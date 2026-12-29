@@ -444,6 +444,9 @@ async fn run_job(
                 stream_out(link, &msg, &job, worker, resp.status, resp.content_type, resp.started, chunks, cancel).await
             }
         },
+        Err(ExecError::Final(status, message)) => {
+            finish(link, &msg, &job, Reply::error(status, worker, "server_error", &message)).await
+        }
         Err(ExecError::Deadline) => {
             finish(link, &msg, &job, Reply::error(504, worker, "timeout", "deadline passed while running")).await
         }

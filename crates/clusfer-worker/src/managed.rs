@@ -616,6 +616,8 @@ mod tests {
         assert!(check("q,engine=external,url=http://x,slots=1").is_err());
         assert!(check("q=Qwen/x,engine=remote,url=https://x,key-env=AWS_SECRET_ACCESS_KEY").is_err());
         assert!(check("q").is_err());
+        let e = check("q=Qwen/Qwen3-0.6B-GGUF:Q8_0,response.provider=x").unwrap_err();
+        assert!(e.contains("'response.provider='"), "request-map overrides stay with the operator: {e}");
         let llama_only = Policy::parse("llamacpp", "*").unwrap();
         assert!(llama_only.check(&spec::parse("w=ggml-org/whisper.cpp/ggml-base.en.bin").unwrap(), &hw).is_err());
         assert!(Policy::parse("remote", "*").is_err());

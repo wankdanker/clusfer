@@ -18,6 +18,10 @@ pub enum ExecError {
     /// The deadline passed while the job was running.
     #[error("deadline passed")]
     Deadline,
+    /// Answer with this status and message, without running the job again: running it again
+    /// would end the same way (a reply the request map cannot reshape).
+    #[error("{1}")]
+    Final(u16, String),
 }
 
 /// What an engine answered: a whole body, or a stream it is still sending.
@@ -272,19 +276,60 @@ impl HttpEngine {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/json")
                 .to_string();
-            let streaming = resp.status().is_success() && content_type.starts_with("text/event-stream");
+            let ok = resp.status().is_success();
+            let streaming = ok && content_type.starts_with("text/event-stream");
+            let map = self.request_map.as_ref().filter(|m| ok && m.reshapes_replies(&job.path));
             let body = if streaming {
-                Body::Stream(resp.bytes_stream().map(|r| r.map_err(classify)).boxed())
+                let chunks = resp.bytes_stream().map(|r| r.map_err(classify)).boxed();
+                match map.and_then(|m| m.events(&job.path, &self.engine_fields(job).0)) {
+                    Some(events) => Body::Stream(reshape_events(chunks, events)),
+                    None => Body::Stream(chunks),
+                }
             } else {
                 let left = job.remaining().ok_or(ExecError::Deadline)?;
-                match tokio::time::timeout(left, resp.bytes()).await {
+                let whole = match tokio::time::timeout(left, resp.bytes()).await {
                     Err(_) => return Err(ExecError::Deadline),
-                    Ok(b) => Body::Whole(b.map_err(classify)?),
+                    Ok(b) => b.map_err(classify)?,
+                };
+                match map.filter(|_| content_type.starts_with("application/json")) {
+                    Some(m) => match m.reply(&job.path, whole, &self.engine_fields(job).0).await {
+                        Ok(b) => Body::Whole(b),
+                        Err(e) => return Err(ExecError::Final(e.status, format!("request-map: {}", e.message))),
+                    },
+                    None => Body::Whole(whole),
                 }
             };
             Ok(Response { status, content_type, body, started })
         }
     }
+}
+
+/// A stream's events, reshaped by a request map's response section as they pass.
+fn reshape_events(
+    chunks: BoxStream<'static, Result<Bytes, ExecError>>,
+    events: crate::request_map::Events,
+) -> BoxStream<'static, Result<Bytes, ExecError>> {
+    futures::stream::unfold((chunks, events, false), |(mut chunks, mut events, done)| async move {
+        if done {
+            return None;
+        }
+        loop {
+            match chunks.next().await {
+                Some(Ok(c)) => {
+                    let out = events.push(&c);
+                    if !out.is_empty() {
+                        return Some((Ok(out), (chunks, events, false)));
+                    }
+                }
+                Some(Err(e)) => return Some((Err(e), (chunks, events, true))),
+                None => {
+                    let out = events.finish();
+                    return (!out.is_empty()).then(|| (Ok(out), (chunks, events, true)));
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
 /// A refusal (400, 413) in OpenAI's error shape.

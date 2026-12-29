@@ -224,7 +224,8 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `allow-env` | `remote`: more variables `url` and `header` may use as `${NAME}`, joined by `+` | `CLUSFER_VAR_*` only |
 | `tier` | `overflow`: take jobs only when the model's other instances cannot keep up | |
 | `overflow-after` | `tier=overflow`: how long the oldest job may wait before this instance takes jobs | `10s` |
-| `request-map` | A JSON file saying how to reshape requests for a server whose API differs from OpenAI's (see [Request maps](#request-maps)) | |
+| `request-map` | A JSON file saying how to reshape requests and replies for a server whose API differs from OpenAI's (see [Request maps](#request-maps)) | |
+| `request.<field>`, `response.<field>` | Set a field on every request or successful reply: `response.usage.cost=0,response.provider=CCR-AI` (see [Request maps](#request-maps)) | |
 
 Engines and how the worker gets them:
 
@@ -383,21 +384,49 @@ quantizations only when they have been checked to answer alike.
 ### Request maps
 
 Some servers speak OpenAI's API with differences: other field names, the audio as base64 JSON
-instead of a form, settings every request should carry. `request-map=PATH` names a JSON file,
-keyed by endpoint (`chat`, `completions`, `embeddings`, `responses`, `rerank`, `transcriptions`,
-`translations`, `systemone`), that says what to send instead. It works with any engine and is
-read once at start; a bad file is a startup error. Deployments cannot set it.
+instead of a form, settings every request should carry. And some callers expect fields another
+API puts on its replies, such as OpenRouter's `usage.cost` and `provider`. `request-map=PATH`
+names a JSON file, keyed by endpoint (`chat`, `completions`, `embeddings`, `responses`,
+`rerank`, `transcriptions`, `translations`, `systemone`), that says what to send instead and
+what to answer with. It works with any engine and is read once at start; a bad file is a
+startup error. Deployments cannot set it.
 
-Each entry may have:
+Each entry has a `request` section, a `response` section, or both, with the same keys. Keys
+written directly on the entry are its `request` section, as in maps from before 0.9.
 
 | Key | What it does |
 |---|---|
-| `body` | The body to send, as a template (below). The request is sent as JSON, with only the fields the template names. |
-| `strip` | Fields removed from a JSON body: `["models", "provider.only"]` (a dot reaches inside an object). |
-| `defaults` | Fields added to a JSON body where the request has none (inside objects too). The caller's own value wins, so defaults are a convenience, not a control. |
-| `override` | Fields set in a JSON body, each replacing whatever the caller sent under that name. |
-| `path` | Another path to send it to. |
-| `max_bytes` | The largest request the entry takes, in bytes (default 25 MiB); larger ones get a 413. Reshaping copies a request a few times over (base64 adds a third), so keep it near what the upstream accepts. |
+| `body` | The body to send, as a template (below), with only the fields the template names. |
+| `strip` | Fields removed: `["models", "provider.only"]` (a dot reaches inside an object). |
+| `defaults` | Fields added where the body has none (inside objects too). A value already there wins, so on requests defaults are a convenience, not a control. |
+| `override` | Fields set whatever the body says. `"provider": {...}` replaces the whole value; a dotted key, `"usage.cost": 0`, sets one field inside an object, making the object if it is missing and keeping the rest. |
+| `path` | Requests only: another path to send it to. |
+| `max_bytes` | The largest body the section reshapes, in bytes (default 25 MiB). A larger request gets a 413, a larger reply a 502. Reshaping copies a body a few times over (base64 adds a third), so keep it near what the upstream accepts. |
+
+A `response` section changes successful JSON replies; errors and other content (text, audio)
+pass unchanged. A reply the section cannot reshape is answered 502 and not run again. In a
+stream, every event goes through the section on its own, and a dotted key only lands on the
+events that have its object: with `"usage.cost": 0`, the cost goes on the last event, the one
+with the usage, while `"provider"` goes on every event. When a `response` section sets
+anything under `usage`, the worker asks the engine for that last event
+(`stream_options.include_usage`), so streams always end with one.
+
+For a few fields, the model line saves writing a file: `request.<field>=value` and
+`response.<field>=value` are overrides, dotted as above. A value that is JSON (`0`, `true`,
+`[1,2]`) is that value; anything else is a string. They apply to every endpoint (on the request
+side, to those whose requests are JSON, or whose entry has a `body`), on top of the file's
+own overrides if there is a file, so the model line wins. To make a self-hosted model's replies
+look like OpenRouter's:
+
+```bash
+clusfer worker --model 'qwen/qwen4-35b-a3b=Qwen/Qwen4-35B-A3B-FP8,engine=vllm,response.usage.cost=0,response.provider=CCR-AI'
+```
+
+The same as a file:
+
+```json
+{"chat": {"response": {"override": {"usage.cost": 0, "provider": "CCR-AI"}}}}
+```
 
 Without a map, a remote gets every field the caller sends, including the provider's own
 options (OpenRouter's `models` fallbacks, `plugins`, `provider`), billed to your key. A `body`
@@ -416,7 +445,7 @@ In a `body` template, a string that is a whole reference is replaced:
 
 A reference to something the request lacks drops that member, and an object or list left empty
 by that is dropped too. Other values are sent as written; `$$` starts a string that begins with
-`$`. A request that does not fit the map (a field that is not a number, an object where a value
+`$`. In a `response` section, `$name` is a field of the reply. A request that does not fit the map (a field that is not a number, an object where a value
 belongs, a body that is neither JSON nor a form) is answered 400 and not retried; the message
 repeats at most 64 characters of the caller's value. Endpoints without an entry go through unchanged.
 

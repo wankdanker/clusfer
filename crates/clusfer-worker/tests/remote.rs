@@ -3,6 +3,7 @@
 //! resting the instance, and a rate limit sending the job back.
 
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use bytes::Bytes;
 use clusfer_worker::engine::{self, Programs, Settings};
@@ -18,13 +19,35 @@ async fn provider() -> String {
     let chat = post(|headers: HeaderMap, body: Bytes| async move {
         let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         if !matches!(h("authorization").as_str(), "Bearer sk-remote" | "Bearer ya29.from-google") {
-            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "bad key"})));
+            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "bad key"}))).into_response();
         }
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         if v["model"] == "rate/limited" {
-            return (StatusCode::TOO_MANY_REQUESTS, axum::Json(serde_json::json!({"error": "slow down"})));
+            return (StatusCode::TOO_MANY_REQUESTS, axum::Json(serde_json::json!({"error": "slow down"})))
+                .into_response();
         }
-        (StatusCode::OK, axum::Json(serde_json::json!({"model": v["model"], "project": h("x-project")})))
+        if v["stream"] == true {
+            // Like vLLM: `usage` is null on every event, and a last event carries it when asked.
+            let mut sse = String::new();
+            for word in ["Hel", "lo"] {
+                let e =
+                    serde_json::json!({"model": v["model"], "choices": [{"delta": {"content": word}}], "usage": null});
+                sse.push_str(&format!("data: {e}\n\n"));
+            }
+            if v["stream_options"]["include_usage"] == true {
+                let e = serde_json::json!({"model": v["model"], "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}});
+                sse.push_str(&format!("data: {e}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            return (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response();
+        }
+        (
+            StatusCode::OK,
+            axum::Json(
+                serde_json::json!({"model": v["model"], "project": h("x-project"), "usage": {"prompt_tokens": 3}}),
+            ),
+        )
+            .into_response()
     });
     let token = post(|body: String| async move {
         assert!(body.contains("grant_type=refresh_token"), "{body}");
@@ -227,6 +250,42 @@ async fn a_request_map_turns_an_upload_into_the_remotes_json() {
 
     // Chat has no entry, so it goes through as before.
     assert_eq!(answer(&instances[0], "stt").await.unwrap()["model"], "openai/whisper-large-v3-turbo");
+}
+
+#[tokio::test]
+async fn model_line_overrides_put_cost_and_provider_on_replies_and_streams() {
+    clusfer_worker::install_crypto();
+    let url = provider().await;
+    // SAFETY: a name used by this test only, set before anything reads it.
+    unsafe { std::env::set_var("REMOTE_T6_KEY", "sk-remote") };
+    let (instances, _) = start(&format!(
+        "q=qwen/q,engine=remote,url={url}/api/v1,key-env=REMOTE_T6_KEY,response.usage.cost=0,response.provider=CCR-AI"
+    ));
+    let inst = &instances[0];
+    let v = answer(inst, "q").await.unwrap();
+    assert_eq!(v["usage"], serde_json::json!({"prompt_tokens": 3, "cost": 0}), "the engine's counts are kept");
+    assert_eq!(v["provider"], "CCR-AI");
+
+    let mut j = job("q");
+    j.body = Bytes::from_static(br#"{"model":"q","messages":[],"stream":true}"#);
+    let resp = inst.executor.run(&j).await.unwrap();
+    let Body::Stream(mut chunks) = resp.body else { panic!("not a stream") };
+    let mut all = Vec::new();
+    while let Some(c) = futures::StreamExt::next(&mut chunks).await {
+        all.extend_from_slice(&c.unwrap());
+    }
+    let text = String::from_utf8(all).unwrap();
+    let events: Vec<serde_json::Value> = text
+        .split("\n\n")
+        .filter_map(|e| e.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3, "the worker asked for the usage event: {text}");
+    assert!(events.iter().all(|e| e["provider"] == "CCR-AI"), "{text}");
+    assert!(events[..2].iter().all(|e| e["usage"].is_null()), "no cost on events without usage: {text}");
+    assert_eq!(events[2]["usage"], serde_json::json!({"prompt_tokens": 3, "completion_tokens": 2, "cost": 0}));
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
 }
 
 #[tokio::test]

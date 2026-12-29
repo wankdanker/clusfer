@@ -127,8 +127,13 @@ pub fn parse(spec: &str) -> Result<ModelSpec, String> {
         let (k, v) =
             part.split_once('=').ok_or_else(|| format!("--model '{spec}': expected key=value, got '{part}'"))?;
         let k = k.trim();
-        if !KEYS.contains(&k) {
-            return Err(format!("--model '{spec}': unknown key '{k}' (known: {})", KEYS.join(", ")));
+        // `request.<field>=` and `response.<field>=`: request-map overrides on the model line.
+        let shorthand = k.split_once('.').is_some_and(|(s, f)| (s == "request" || s == "response") && !f.is_empty());
+        if !KEYS.contains(&k) && !shorthand {
+            return Err(format!(
+                "--model '{spec}': unknown key '{k}' (known: {}, request.<field>, response.<field>)",
+                KEYS.join(", ")
+            ));
         }
         if k == "lora" {
             let (n, src) = v
@@ -221,6 +226,16 @@ mod tests {
         assert!(parse("q,header=Authorization=Bearer x").unwrap_err().contains("key-env"));
         assert!(parse("q,header=bad name=x").is_err());
         assert!(parse("q,header==x").is_err());
+    }
+
+    #[test]
+    fn request_map_overrides_on_the_model_line() {
+        let s =
+            parse(r#"q=x,response.usage.cost=0,response.provider="CCR-AI,box",request.reasoning.effort=low"#).unwrap();
+        assert_eq!(s.get("response.provider"), Some("CCR-AI,box"));
+        assert_eq!(s.get("request.reasoning.effort"), Some("low"));
+        assert!(parse("q,responses.x=1").unwrap_err().contains("unknown key"));
+        assert!(parse("q,response.=1").unwrap_err().contains("unknown key"));
     }
 
     #[test]

@@ -150,8 +150,8 @@ only with `--managed`, and then only:
 - sources matching `--managed-sources` globs, LoRA adapters included (keep them to
   organizations you trust: weights are code-adjacent, and llama.cpp and vLLM parse them);
 - a fixed set of spec keys, with no `args`, `url`, `header`, `auth`, `key-env`, `key-file`,
-  `allow-env` or `request-map`, so a deployment cannot add engine flags, read the worker's
-  environment or name a file on it.
+  `allow-env`, `request-map` or `request.`/`response.` overrides, so a deployment cannot add
+  engine flags, read the worker's environment, name a file on it or rewrite its traffic.
 
 In NATS, only the gateway user can write the `CLUSFER_DEPLOY` bucket. Worker users read it and
 write `CLUSFER_DEPLOY_STATUS` only, so a compromised worker cannot deploy to the others. With a

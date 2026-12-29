@@ -1,30 +1,48 @@
-//! `request-map=PATH`: reshape a request before it goes to the engine, for a server whose API
-//! differs from OpenAI's for some endpoint. OpenRouter's speech to text, for one, takes JSON
-//! with the audio in base64 where OpenAI's takes a multipart form.
+//! `request-map=PATH`: reshape a model's requests before they go to the engine, and its
+//! replies before they go back, for a server whose API differs from OpenAI's for some endpoint
+//! (OpenRouter's speech to text takes JSON with the audio in base64), or to make replies carry
+//! fields another API has (`usage.cost` and `provider`, as OpenRouter's do).
 //!
-//! The file is JSON, keyed by endpoint name (`chat`, `transcriptions`, ...). Each entry may say:
+//! The file is JSON, keyed by endpoint name (`chat`, `transcriptions`, ...). Each entry has a
+//! `request` section, a `response` section, or both; keys given directly on the entry are its
+//! `request` section, as in maps written before responses could be reshaped. A section may say:
 //!
 //! - `body`: the body to send instead, as a template. A string that is a whole reference is
-//!   replaced by what it names: `$field` is a field of the request (a JSON field, or a form's
-//!   text field), `$model` the model's name at the engine, and `$field.base64`, `.ext`,
+//!   replaced by what it names: `$field` is a field of the request or reply (a JSON field, or a
+//!   form's text field), `$model` the model's name at the engine, and `$field.base64`, `.ext`,
 //!   `.name`, `.type` or `.size` describe an uploaded file. `:number`, `:int`, `:bool`, `:json`
 //!   or `:string` after a reference converts it (form fields are text). A reference to
-//!   something the request does not have leaves its member out, and an object or array left
+//!   something the body does not have leaves its member out, and an object or array left
 //!   with nothing in it is left out too. `$$` starts a string that begins with `$`.
-//!   A field the caller sends goes into a slot as a single value or a list of single values;
-//!   an object needs `:json`, so a slot cannot carry more than the operator meant.
-//! - `strip`: fields removed from the body (`models`, or `provider.only` inside an object).
-//! - `defaults`: fields added to a JSON body where the request does not set them. Advisory: the
-//!   caller's own value wins.
-//! - `override`: fields set in a JSON body whatever the request said, each replacing the
-//!   caller's whole value.
-//! - `path`: another path to send it to, such as `/v1/audio/speech-to-text`.
-//! - `max_bytes`: the largest request the entry reshapes (default 25 MiB); larger ones are
-//!   refused with a 413, since reshaping (base64 above all) multiplies a request's memory.
+//!   A field goes into a slot as a single value or a list of single values; an object needs
+//!   `:json`, so a slot cannot carry more than the operator meant.
+//! - `strip`: fields removed (`models`, or `provider.only` inside an object).
+//! - `defaults`: fields added where the body does not have them. Advisory: a value already
+//!   there wins.
+//! - `override`: fields set whatever the body said. `"provider": {...}` replaces the whole
+//!   value; a dotted key, `"usage.cost": 0`, sets one field inside an object, making the object
+//!   if it is missing and keeping its other fields.
+//! - `path` (requests only): another path to send it to, such as `/v1/audio/speech-to-text`.
+//! - `max_bytes`: the largest body the section reshapes (default 25 MiB). A larger request is
+//!   refused with a 413; a larger reply is answered with a 502, since reshaping (base64 above
+//!   all) multiplies a body's memory.
 //!
-//! Endpoints without an entry go through unchanged. The body sent is JSON whenever an entry
-//! applies. Only a `body` template, or `strip` and `override`, limit what a caller can send:
-//! without them every field the caller sends reaches the engine.
+//! The steps run in that order: `body` (or the body as it came), `strip`, `defaults`,
+//! `override`. Endpoints without an entry go through unchanged. A request the map changes is
+//! sent as JSON. Only a `body` template, or `strip` and `override`, limit what a caller can
+//! send: without them every field the caller sends reaches the engine.
+//!
+//! Replies: a `response` section changes successful JSON replies; errors and other content
+//! (text, audio) pass as they are. In a stream each event is reshaped on its own, and a dotted
+//! key only goes on the events that have its object: `usage.cost` on the event with the usage,
+//! `provider` on every event. When a `response` section sets anything under `usage`, streamed
+//! requests ask the engine for that usage event (`stream_options.include_usage`).
+//!
+//! The model line can add overrides without a file: `request.<field>=value` and
+//! `response.<field>=value` (dotted, as above), such as `response.usage.cost=0`. A value that
+//! is JSON (`0`, `true`, `[1,2]`) is that value; anything else is a string. They apply to every
+//! endpoint (requests: those whose requests are JSON, or whose entry has a `body`), after the
+//! file's own overrides, so the model line wins.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -34,23 +52,65 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// What a map does to one endpoint's requests.
-#[derive(Debug, Clone, Default)]
-struct Entry {
+/// What a map does to one side (request or reply) of one endpoint.
+#[derive(Debug, Clone)]
+struct Section {
     path: Option<String>,
     body: Option<Value>,
     strip: Vec<Vec<String>>,
-    defaults: Option<Map<String, Value>>,
-    overrides: Option<Map<String, Value>>,
+    defaults: Vec<(Vec<String>, Value)>,
+    overrides: Vec<(Vec<String>, Value)>,
     max_bytes: usize,
 }
 
-/// What an entry reshapes when it does not say `max_bytes`: OpenAI's own upload limit.
+impl Default for Section {
+    fn default() -> Self {
+        Section {
+            path: None,
+            body: None,
+            strip: Vec::new(),
+            defaults: Vec::new(),
+            overrides: Vec::new(),
+            max_bytes: DEFAULT_MAX_BYTES,
+        }
+    }
+}
+
+impl Section {
+    /// Whether the section sets anything under the top-level field `field`.
+    fn sets(&self, field: &str) -> bool {
+        self.defaults.iter().chain(&self.overrides).any(|(p, _)| p[0] == field)
+    }
+
+    /// `strip`, `defaults` and `override`, in that order. `create`: whether a dotted key makes
+    /// the objects on its path (not in a stream's events).
+    fn edit(&self, o: &mut Map<String, Value>, create: bool) {
+        for path in &self.strip {
+            strip(o, path);
+        }
+        for (path, v) in &self.defaults {
+            put(o, path, v, create, true);
+        }
+        for (path, v) in &self.overrides {
+            put(o, path, v, create, false);
+        }
+    }
+}
+
+/// One endpoint's entry.
+#[derive(Debug, Clone, Default)]
+struct Entry {
+    request: Option<Arc<Section>>,
+    response: Option<Arc<Section>>,
+}
+
+/// What a section reshapes when it does not say `max_bytes`: OpenAI's own upload limit.
 pub const DEFAULT_MAX_BYTES: usize = 25 * 1024 * 1024;
 /// How much of a caller's value an error message repeats.
 const ECHO: usize = 64;
+const FORMS: &[&str] = &["transcriptions", "translations"];
 
-/// A model's request map, by API path.
+/// A model's map, by API path.
 #[derive(Debug, Clone, Default)]
 pub struct RequestMap {
     entries: HashMap<String, Arc<Entry>>,
@@ -64,7 +124,7 @@ pub struct Reshaped {
     pub body: Bytes,
 }
 
-/// Why a request could not be reshaped: the caller's doing, answered with this status.
+/// Why a body could not be reshaped, answered with this status.
 #[derive(Debug, PartialEq)]
 pub struct Refused {
     pub status: u16,
@@ -138,11 +198,94 @@ fn check(t: &Value) -> Result<(), String> {
     }
 }
 
+/// `provider.only` as `["provider", "only"]`.
+fn dotted(field: &str) -> Option<Vec<String>> {
+    let parts: Vec<String> = field.split('.').map(str::to_string).collect();
+    (!field.is_empty() && parts.iter().all(|p| !p.is_empty())).then_some(parts)
+}
+
+const SECTION_KEYS: &str = "path, body, strip, defaults, override, max_bytes";
+
+fn parse_section(at: &str, e: Map<String, Value>, response: bool) -> Result<Section, String> {
+    let mut s = Section::default();
+    for (k, v) in e {
+        match (k.as_str(), v) {
+            ("path", _) if response => return Err(format!("{at}: path is for requests only")),
+            ("path", Value::String(p)) if p.starts_with('/') => s.path = Some(p),
+            ("path", _) => return Err(format!("{at}: path must be a string starting with '/'")),
+            ("body", v) => {
+                check(&v).map_err(|e| format!("{at}: body: {e}"))?;
+                s.body = Some(v);
+            }
+            ("defaults" | "override", Value::Object(o)) => {
+                let mut fields = Vec::new();
+                for (field, v) in o {
+                    let path = dotted(&field)
+                        .ok_or_else(|| format!("{at}: {k}: '{field}' is not a field name or a dotted path"))?;
+                    fields.push((path, v));
+                }
+                if k == "defaults" { s.defaults = fields } else { s.overrides = fields }
+            }
+            ("defaults" | "override", _) => return Err(format!("{at}: {k} must be an object")),
+            ("strip", Value::Array(items)) => {
+                for item in items {
+                    let path = item.as_str().and_then(dotted).ok_or_else(|| {
+                        format!("{at}: strip takes field names such as \"models\" or \"provider.only\", not {item}")
+                    })?;
+                    s.strip.push(path);
+                }
+            }
+            ("strip", _) => return Err(format!("{at}: strip must be a list of field names")),
+            ("max_bytes", Value::Number(n)) if n.as_u64().is_some_and(|b| b > 0) => {
+                s.max_bytes = n.as_u64().unwrap_or_default() as usize;
+            }
+            ("max_bytes", _) => return Err(format!("{at}: max_bytes must be a positive number of bytes")),
+            (other, _) => return Err(format!("{at}: '{other}' is not known ({SECTION_KEYS})")),
+        }
+    }
+    Ok(s)
+}
+
 impl RequestMap {
     /// Read a map file.
     pub fn load(path: &str) -> Result<RequestMap, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("request-map {path}: {e}"))?;
         RequestMap::parse(&text).map_err(|e| format!("request-map {path}: {e}"))
+    }
+
+    /// A model's map: its `request-map=` file, if any, with the model line's `request.` and
+    /// `response.` overrides added. `None` when it has neither.
+    pub fn for_spec(spec: &crate::spec::ModelSpec) -> Result<Option<RequestMap>, String> {
+        let mut map = match spec.get("request-map") {
+            Some(path) => Some(RequestMap::load(path)?),
+            None => None,
+        };
+        for (key, value) in &spec.options {
+            let Some((side, field)) = key.split_once('.').filter(|(s, _)| *s == "request" || *s == "response") else {
+                continue;
+            };
+            map.get_or_insert_with(RequestMap::default)
+                .add_override(side == "response", field, value)
+                .map_err(|e| format!("{key}=: {e}"))?;
+        }
+        Ok(map)
+    }
+
+    /// Add an override from the model line to every endpoint it applies to.
+    fn add_override(&mut self, response: bool, field: &str, value: &str) -> Result<(), String> {
+        let path = dotted(field).ok_or_else(|| format!("'{field}' is not a field name or a dotted path"))?;
+        let value = serde_json::from_str::<Value>(value).unwrap_or_else(|_| Value::String(value.to_string()));
+        for (name, api) in ENDPOINTS {
+            let entry = Arc::make_mut(self.entries.entry(api.to_string()).or_default());
+            let side = if response { &mut entry.response } else { &mut entry.request };
+            // A form request has no JSON to set a field in unless a template makes some.
+            if !response && FORMS.contains(name) && side.as_ref().is_none_or(|s| s.body.is_none()) {
+                continue;
+            }
+            Arc::make_mut(side.get_or_insert_with(Default::default)).overrides.push((path.clone(), value.clone()));
+        }
+        self.entries.retain(|_, e| e.request.is_some() || e.response.is_some());
+        Ok(())
     }
 
     pub fn parse(text: &str) -> Result<RequestMap, String> {
@@ -154,65 +297,48 @@ impl RequestMap {
                 let known: Vec<_> = ENDPOINTS.iter().map(|(n, _)| *n).collect();
                 return Err(format!("'{endpoint}' is not an endpoint ({})", known.join(", ")));
             };
-            let Value::Object(e) = e else { return Err(format!("{endpoint}: must be an object")) };
-            let mut entry = Entry { max_bytes: DEFAULT_MAX_BYTES, ..Entry::default() };
-            for (k, v) in e {
-                match (k.as_str(), v) {
-                    ("path", Value::String(p)) if p.starts_with('/') => entry.path = Some(p),
-                    ("path", _) => return Err(format!("{endpoint}: path must be a string starting with '/'")),
-                    ("body", v) => {
-                        check(&v).map_err(|e| format!("{endpoint}: body: {e}"))?;
-                        entry.body = Some(v);
-                    }
-                    ("defaults", Value::Object(o)) => entry.defaults = Some(o),
-                    ("override", Value::Object(o)) => entry.overrides = Some(o),
-                    ("defaults" | "override", _) => return Err(format!("{endpoint}: {k} must be an object")),
-                    ("strip", Value::Array(items)) => {
-                        for item in items {
-                            let field = item.as_str().unwrap_or_default();
-                            let parts: Vec<String> = field.split('.').map(str::to_string).collect();
-                            if field.is_empty() || parts.iter().any(String::is_empty) {
-                                return Err(format!(
-                                    "{endpoint}: strip takes field names such as \"models\" or \"provider.only\", not {item}"
-                                ));
-                            }
-                            entry.strip.push(parts);
-                        }
-                    }
-                    ("strip", _) => return Err(format!("{endpoint}: strip must be a list of field names")),
-                    ("max_bytes", Value::Number(n)) if n.as_u64().is_some_and(|b| b > 0) => {
-                        entry.max_bytes = n.as_u64().unwrap_or_default() as usize;
-                    }
-                    ("max_bytes", _) => {
-                        return Err(format!("{endpoint}: max_bytes must be a positive number of bytes"));
-                    }
-                    (other, _) => {
-                        return Err(format!(
-                            "{endpoint}: '{other}' is not known (path, body, strip, defaults, override, max_bytes)"
-                        ));
-                    }
+            let Value::Object(mut e) = e else { return Err(format!("{endpoint}: must be an object")) };
+            let mut entry = Entry::default();
+            match e.remove("response") {
+                Some(Value::Object(r)) => {
+                    entry.response = Some(Arc::new(parse_section(&format!("{endpoint}.response"), r, true)?));
                 }
+                Some(_) => return Err(format!("{endpoint}: response must be an object")),
+                None => {}
             }
-            let form = matches!(endpoint.as_str(), "transcriptions" | "translations");
-            if form
-                && entry.body.is_none()
-                && (entry.defaults.is_some() || entry.overrides.is_some() || !entry.strip.is_empty())
-            {
-                return Err(format!(
-                    "{endpoint}: requests here are forms, so strip, defaults and override need a body template"
-                ));
+            let request = match e.remove("request") {
+                Some(Value::Object(r)) if e.is_empty() => Some(r),
+                Some(Value::Object(_)) => {
+                    return Err(format!(
+                        "{endpoint}: put request keys in \"request\" or directly on the entry, not both"
+                    ));
+                }
+                Some(_) => return Err(format!("{endpoint}: request must be an object")),
+                None => (!e.is_empty()).then_some(e),
+            };
+            if let Some(r) = request {
+                let s = parse_section(&endpoint, r, false)?;
+                if FORMS.contains(&endpoint.as_str())
+                    && s.body.is_none()
+                    && (!s.defaults.is_empty() || !s.overrides.is_empty() || !s.strip.is_empty())
+                {
+                    return Err(format!(
+                        "{endpoint}: requests here are forms, so strip, defaults and override need a body template"
+                    ));
+                }
+                entry.request = Some(Arc::new(s));
             }
             entries.insert(path.to_string(), Arc::new(entry));
         }
         Ok(RequestMap { entries })
     }
 
-    /// Whether the map changes requests to `path`.
+    /// Whether the map may change requests to `path`.
     pub fn covers(&self, path: &str) -> bool {
-        self.entries.contains_key(path)
+        self.entries.get(path).is_some_and(|e| e.request.is_some() || e.wants_usage())
     }
 
-    /// Reshape a request to `path`, or `None` when the map has no entry for it. `model` is the
+    /// Reshape a request to `path`, or `None` when the map leaves it as it is. `model` is the
     /// model's name at the engine, and `extra` fields the worker itself puts on every request
     /// (a LoRA selection, say), set last. An error is the caller's: the request does not fit.
     pub async fn apply(
@@ -223,11 +349,17 @@ impl RequestMap {
         model: &str,
         extra: Map<String, Value>,
     ) -> Option<Result<Reshaped, Refused>> {
-        let entry = self.entries.get(path)?.clone();
-        if body.len() > entry.max_bytes {
+        let entry = self.entries.get(path)?;
+        let usage = entry.wants_usage() && streamed(body);
+        let section = match &entry.request {
+            Some(s) => s.clone(),
+            None if usage => Arc::new(Section::default()),
+            None => return None,
+        };
+        if body.len() > section.max_bytes {
             return Some(Err(Refused {
                 status: 413,
-                message: format!("the request is {} bytes; this model takes at most {}", body.len(), entry.max_bytes),
+                message: format!("the request is {} bytes; this model takes at most {}", body.len(), section.max_bytes),
             }));
         }
         let input = match read(content_type, body).await {
@@ -235,10 +367,158 @@ impl RequestMap {
             Err(e) => return Some(Err(e.into())),
         };
         let model = model.to_string();
+        let target = section.path.clone();
         // Templating, base64 and serializing are CPU work proportional to the request: off the
         // async threads.
-        let built = tokio::task::spawn_blocking(move || build(&entry, input, &model, extra)).await;
-        Some(built.unwrap_or_else(|e| Err(format!("reshaping failed: {e}").into())))
+        let built = tokio::task::spawn_blocking(move || {
+            let mut out = build(&section, input, &model, true, true)?;
+            if let Value::Object(o) = &mut out {
+                for (k, v) in extra {
+                    o.insert(k, v);
+                }
+                if usage && o.get("stream") == Some(&Value::Bool(true)) {
+                    put(o, &["stream_options".into(), "include_usage".into()], &Value::Bool(true), true, false);
+                }
+            }
+            Ok(Bytes::from(serde_json::to_vec(&out).expect("JSON")))
+        })
+        .await;
+        Some(match built {
+            Ok(Ok(body)) => Ok(Reshaped { path: target, content_type: "application/json".into(), body }),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(format!("reshaping failed: {e}").into()),
+        })
+    }
+
+    fn response(&self, path: &str) -> Option<Arc<Section>> {
+        self.entries.get(path)?.response.clone()
+    }
+
+    /// Whether the map changes successful replies from `path`.
+    pub fn reshapes_replies(&self, path: &str) -> bool {
+        self.response(path).is_some()
+    }
+
+    /// Reshape a whole successful JSON reply from `path`. A reply that is not a JSON object
+    /// passes as it is. An error (the reply is too big, or does not fit the template) is the
+    /// map's or the engine's, not the caller's: the worker answers it with a 502.
+    pub async fn reply(&self, path: &str, body: Bytes, model: &str) -> Result<Bytes, Refused> {
+        let Some(section) = self.response(path) else { return Ok(body) };
+        if body.len() > section.max_bytes {
+            return Err(Refused {
+                status: 502,
+                message: format!(
+                    "the reply is {} bytes; this model reshapes at most {}",
+                    body.len(),
+                    section.max_bytes
+                ),
+            });
+        }
+        let model = model.to_string();
+        tokio::task::spawn_blocking(move || {
+            let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&body) else { return Ok(body) };
+            let input = Input { fields, files: HashMap::new(), json: true };
+            let out = build(&section, input, &model, false, true)
+                .map_err(|e| Refused { status: 502, message: format!("the reply: {}", e.message) })?;
+            Ok(Bytes::from(serde_json::to_vec(&out).expect("JSON")))
+        })
+        .await
+        .unwrap_or_else(|e| Err(Refused { status: 502, message: format!("reshaping failed: {e}") }))
+    }
+
+    /// Something that reshapes the events of a successful stream from `path`, if the map changes
+    /// its replies.
+    pub fn events(&self, path: &str, model: &str) -> Option<Events> {
+        Some(Events { section: self.response(path)?, model: model.to_string(), buf: Vec::new() })
+    }
+}
+
+impl Entry {
+    /// Whether streams need the engine's usage event, for the reply section to set fields in.
+    fn wants_usage(&self) -> bool {
+        self.response.as_ref().is_some_and(|r| r.sets("usage"))
+    }
+}
+
+/// Whether a request body asks for a stream (`"stream": true`).
+fn streamed(body: &Bytes) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        #[serde(default)]
+        stream: bool,
+    }
+    serde_json::from_slice::<Probe>(body).is_ok_and(|p| p.stream)
+}
+
+/// Reshapes server-sent events as they pass: each `data:` line that is a JSON object (not an
+/// error) goes through the reply section. Chunks may split events; a part event waits for the
+/// rest, up to `max_bytes`, after which it passes as it is.
+pub struct Events {
+    section: Arc<Section>,
+    model: String,
+    buf: Vec<u8>,
+}
+
+impl Events {
+    /// Take a chunk from the engine; return what can be sent on.
+    pub fn push(&mut self, chunk: &[u8]) -> Bytes {
+        self.buf.extend_from_slice(chunk);
+        let Some(end) = self.buf.windows(2).rposition(|w| w == b"\n\n") else {
+            if self.buf.len() > self.section.max_bytes {
+                return Bytes::from(std::mem::take(&mut self.buf));
+            }
+            return Bytes::new();
+        };
+        let rest = self.buf.split_off(end + 2);
+        let done = std::mem::replace(&mut self.buf, rest);
+        self.lines(&done)
+    }
+
+    /// The end of the stream: whatever is left.
+    pub fn finish(&mut self) -> Bytes {
+        let done = std::mem::take(&mut self.buf);
+        self.lines(&done)
+    }
+
+    fn lines(&self, text: &[u8]) -> Bytes {
+        let mut out = Vec::with_capacity(text.len() + 64);
+        for (i, line) in text.split(|b| *b == b'\n').enumerate() {
+            if i > 0 {
+                out.push(b'\n');
+            }
+            match self.event(line) {
+                Some(new) => out.extend_from_slice(&new),
+                None => out.extend_from_slice(line),
+            }
+        }
+        Bytes::from(out)
+    }
+
+    /// One `data:` line reshaped, or `None` to keep it as it is.
+    fn event(&self, line: &[u8]) -> Option<Vec<u8>> {
+        let (line, cr) = match line.strip_suffix(b"\r") {
+            Some(l) => (l, true),
+            None => (line, false),
+        };
+        let data = line.strip_prefix(b"data:")?;
+        let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(data) else { return None };
+        if fields.contains_key("error") {
+            return None;
+        }
+        let input = Input { fields, files: HashMap::new(), json: true };
+        let out = match build(&self.section, input, &self.model, false, false) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e.message, "request-map: a stream event did not fit the response section; sent as it was");
+                return None;
+            }
+        };
+        let mut new = b"data: ".to_vec();
+        new.extend_from_slice(&serde_json::to_vec(&out).expect("JSON"));
+        if cr {
+            new.push(b'\r');
+        }
+        Some(new)
     }
 }
 
@@ -295,8 +575,10 @@ async fn read(content_type: &str, body: &Bytes) -> Result<Input, String> {
     }
 }
 
-fn build(entry: &Entry, input: Input, model: &str, extra: Map<String, Value>) -> Result<Reshaped, Refused> {
-    let mut out = match &entry.body {
+/// The body a section makes from `input`. `own_model`: a body sent as it came gets the
+/// engine's name for the model (requests). `create`: dotted keys make the objects on their path.
+fn build(section: &Section, input: Input, model: &str, own_model: bool, create: bool) -> Result<Value, Refused> {
+    let mut out = match &section.body {
         Some(t) => {
             let out = eval(t, &input, model)?.unwrap_or_else(|| Value::Object(Map::new()));
             drop(input); // the uploaded files, now copied into the body
@@ -304,32 +586,17 @@ fn build(entry: &Entry, input: Input, model: &str, extra: Map<String, Value>) ->
         }
         None if input.json => {
             let mut fields = input.fields;
-            fields.insert("model".into(), Value::String(model.to_string()));
+            if own_model {
+                fields.insert("model".into(), Value::String(model.to_string()));
+            }
             Value::Object(fields)
         }
         None => return Err("this endpoint's map needs a JSON request".into()),
     };
     if let Value::Object(o) = &mut out {
-        for path in &entry.strip {
-            strip(o, path);
-        }
-        if let Some(d) = &entry.defaults {
-            fill(o, d);
-        }
-        if let Some(s) = &entry.overrides {
-            for (k, v) in s {
-                o.insert(k.clone(), v.clone());
-            }
-        }
-        for (k, v) in extra {
-            o.insert(k, v);
-        }
+        section.edit(o, create);
     }
-    Ok(Reshaped {
-        path: entry.path.clone(),
-        content_type: "application/json".into(),
-        body: Bytes::from(serde_json::to_vec(&out).expect("JSON")),
-    })
+    Ok(out)
 }
 
 /// Remove the field at `path` (`["provider", "only"]`).
@@ -342,6 +609,35 @@ fn strip(o: &mut Map<String, Value>, path: &[String]) {
         [first, rest @ ..] => {
             if let Some(Value::Object(inner)) = o.get_mut(first) {
                 strip(inner, rest);
+            }
+        }
+    }
+}
+
+/// Set `v` at `path`. `default`: only where nothing is there yet, looking inside objects both
+/// have. `create`: make missing objects on the way; otherwise a path through a missing object
+/// is left alone.
+fn put(o: &mut Map<String, Value>, path: &[String], v: &Value, create: bool, default: bool) {
+    match path {
+        [] => {}
+        [last] => match (o.get_mut(last), v) {
+            (Some(Value::Object(t)), Value::Object(f)) if default => fill(t, f),
+            (Some(_), _) if default => {}
+            _ => {
+                o.insert(last.clone(), v.clone());
+            }
+        },
+        [first, rest @ ..] => {
+            match o.get(first) {
+                Some(Value::Object(_)) => {}
+                Some(_) if default => return, // a value already there wins
+                _ if !create => return,
+                _ => {
+                    o.insert(first.clone(), Value::Object(Map::new()));
+                }
+            }
+            if let Some(Value::Object(inner)) = o.get_mut(first) {
+                put(inner, rest, v, create, default);
             }
         }
     }
@@ -674,10 +970,125 @@ mod tests {
             (r#"{"chat": {"strip": ["a..b"]}}"#, "field names"),
             (r#"{"chat": {"strip": [1]}}"#, "field names"),
             (r#"{"chat": {"max_bytes": 0}}"#, "max_bytes"),
+            (r#"{"chat": {"response": {"path": "/x"}}}"#, "requests only"),
+            (r#"{"chat": {"response": []}}"#, "object"),
+            (r#"{"chat": {"request": {}, "strip": ["a"]}}"#, "not both"),
+            (r#"{"chat": {"override": {"a..b": 1}}}"#, "dotted path"),
+            (r#"{"chat": {"response": {"defaults": {".x": 1}}}}"#, "dotted path"),
         ] {
             let e = RequestMap::parse(map).unwrap_err();
             assert!(e.contains(says), "{map}: {e}");
         }
+    }
+
+    async fn reply(map: &RequestMap, body: &str) -> Value {
+        let b = map.reply("/v1/chat/completions", Bytes::from(body.to_string()), "m").await.unwrap();
+        serde_json::from_slice(&b).unwrap()
+    }
+
+    #[tokio::test]
+    async fn replies_get_the_same_steps_as_requests() {
+        let m = RequestMap::parse(
+            r#"{"chat": {"response": {
+                "strip": ["system_fingerprint"],
+                "defaults": {"provider": "CCR-AI"},
+                "override": {"usage.cost": 0, "object": "chat.completion"}
+            }}}"#,
+        )
+        .unwrap();
+        let v = reply(&m, r#"{"usage":{"prompt_tokens":3},"system_fingerprint":"x","object":"z"}"#).await;
+        assert_eq!(
+            v,
+            serde_json::json!({"usage": {"prompt_tokens": 3, "cost": 0}, "provider": "CCR-AI", "object": "chat.completion"})
+        );
+        let v = reply(&m, r#"{"provider":"AkashML"}"#).await;
+        assert_eq!(v["provider"], "AkashML", "a default does not replace the engine's value");
+        assert_eq!(v["usage"], serde_json::json!({"cost": 0}), "an override makes the object it needs");
+        let b = m.reply("/v1/chat/completions", Bytes::from_static(b"plain text"), "m").await.unwrap();
+        assert_eq!(b, Bytes::from_static(b"plain text"), "not JSON: as it was");
+        assert!(!m.reshapes_replies("/v1/embeddings"));
+        let small = RequestMap::parse(r#"{"chat": {"response": {"max_bytes": 5, "override": {"a": 1}}}}"#).unwrap();
+        let e = small.reply("/v1/chat/completions", Bytes::from_static(b"{\"b\":22}"), "m").await.unwrap_err();
+        assert_eq!(e.status, 502);
+        let t = RequestMap::parse(r#"{"chat": {"response": {"body": {"text": "$choices"}}}}"#).unwrap();
+        let e = t.reply("/v1/chat/completions", Bytes::from_static(br#"{"choices":[{"a":1}]}"#), "m").await;
+        assert_eq!(e.unwrap_err().status, 502, "a reply that does not fit the template is the map's fault");
+    }
+
+    #[tokio::test]
+    async fn a_dotted_override_keeps_the_rest_of_the_object() {
+        let map = r#"{"chat": {"override": {"provider.order": ["a"]}}}"#;
+        let body = Bytes::from_static(br#"{"provider":{"order":["x"],"sort":"price"}}"#);
+        let (_, v) = run(map, "/v1/chat/completions", "application/json", &body).await.unwrap();
+        assert_eq!(v["provider"], serde_json::json!({"order": ["a"], "sort": "price"}));
+        let map = r#"{"chat": {"request": {"defaults": {"reasoning.effort": "medium"}}}}"#;
+        let body = Bytes::from_static(br#"{"reasoning":{"enabled":true}}"#);
+        let (_, v) = run(map, "/v1/chat/completions", "application/json", &body).await.unwrap();
+        assert_eq!(v["reasoning"], serde_json::json!({"enabled": true, "effort": "medium"}));
+    }
+
+    #[tokio::test]
+    async fn streams_ask_for_usage_when_the_reply_section_sets_it() {
+        let m = RequestMap::parse(r#"{"chat": {"response": {"override": {"usage.cost": 0}}}}"#).unwrap();
+        assert!(m.covers("/v1/chat/completions"));
+        let plain = Bytes::from_static(br#"{"model":"q","messages":[]}"#);
+        assert!(m.apply("/v1/chat/completions", "application/json", &plain, "m", Map::new()).await.is_none());
+        let streamed = Bytes::from_static(br#"{"model":"q","stream":true,"stream_options":{"x":1}}"#);
+        let r = m.apply("/v1/chat/completions", "application/json", &streamed, "m", Map::new()).await.unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["stream_options"], serde_json::json!({"x": 1, "include_usage": true}));
+        assert_eq!(v["model"], "m");
+        let p = RequestMap::parse(r#"{"chat": {"response": {"override": {"provider": "CCR-AI"}}}}"#).unwrap();
+        assert!(!p.covers("/v1/chat/completions"), "no usage to ask for");
+    }
+
+    #[test]
+    fn stream_events_are_reshaped_across_chunks() {
+        let m =
+            RequestMap::parse(r#"{"chat": {"response": {"override": {"usage.cost": 0, "provider": "P"}}}}"#).unwrap();
+        let mut ev = m.events("/v1/chat/completions", "m").unwrap();
+        let stream = "data: {\"a\":1,\"usage\":null}\n\ndata: {\"error\":{\"message\":\"x\"}}\n\n: ping\n\ndata: {\"usage\":{\"total_tokens\":5}}\r\n\r\ndata: [DONE]\n\n";
+        let mut out = Vec::new();
+        for chunk in stream.as_bytes().chunks(7) {
+            out.extend_from_slice(&ev.push(chunk));
+        }
+        out.extend_from_slice(&ev.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            "data: {\"a\":1,\"provider\":\"P\",\"usage\":null}\n\ndata: {\"error\":{\"message\":\"x\"}}\n\n: ping\n\ndata: {\"provider\":\"P\",\"usage\":{\"cost\":0,\"total_tokens\":5}}\r\n\r\ndata: [DONE]\n\n"
+        );
+    }
+
+    fn spec_map(line: &str) -> Option<RequestMap> {
+        RequestMap::for_spec(&crate::spec::parse(line).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_model_line_builds_or_adds_to_a_map() {
+        assert!(spec_map("m=x,engine=external,url=http://h,slots=1").is_none());
+        let m = spec_map("m=x,response.usage.cost=0,response.provider=CCR-AI,request.reasoning.effort=low").unwrap();
+        let v = reply(&m, r#"{"usage":{"prompt_tokens":1}}"#).await;
+        assert_eq!(v, serde_json::json!({"usage": {"prompt_tokens": 1, "cost": 0}, "provider": "CCR-AI"}));
+        assert!(m.reshapes_replies("/v1/embeddings"), "every endpoint");
+        let (ct, body) = form(&[("model", None, b"stt")]);
+        assert!(
+            m.apply("/v1/audio/transcriptions", &ct, &body, "m", Map::new()).await.is_none(),
+            "a form request has nothing to set a field in"
+        );
+        let body = Bytes::from_static(br#"{"reasoning":{"effort":"high","max_tokens":9}}"#);
+        let r = m.apply("/v1/chat/completions", "application/json", &body, "m", Map::new()).await.unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["reasoning"], serde_json::json!({"effort": "low", "max_tokens": 9}));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.json");
+        std::fs::write(&file, r#"{"chat": {"response": {"override": {"provider": "file", "x": 1}}}}"#).unwrap();
+        let m = spec_map(&format!("m=x,request-map={},response.provider=line", file.display())).unwrap();
+        let v = reply(&m, "{}").await;
+        assert_eq!(v, serde_json::json!({"provider": "line", "x": 1}), "the model line wins over the file");
+        let e = RequestMap::for_spec(&crate::spec::parse("m=x,response.a..b=1").unwrap()).unwrap_err();
+        assert!(e.contains("response.a..b"), "{e}");
     }
 
     #[test]
