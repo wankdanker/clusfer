@@ -38,11 +38,14 @@
 //! `provider` on every event. When a `response` section sets anything under `usage`, streamed
 //! requests ask the engine for that usage event (`stream_options.include_usage`).
 //!
-//! The model line can add overrides without a file: `request.<field>=value` and
-//! `response.<field>=value` (dotted, as above), such as `response.usage.cost=0`. A value that
-//! is JSON (`0`, `true`, `[1,2]`) is that value; anything else is a string. They apply to every
-//! endpoint (requests: those whose requests are JSON, or whose entry has a `body`), after the
-//! file's own overrides, so the model line wins.
+//! The model line can say the same without a file: a `map.` key is a path into the file and its
+//! value what goes there, as in `map.chat.response.override.usage.cost=0`. Leaving out the
+//! endpoint, `map.response.override.usage.cost=0`, means every endpoint (for requests, those
+//! whose requests are JSON or whose entry has a `body`). Values for `override`, `defaults` and
+//! `max_bytes` that are JSON (`0`, `true`, `[1,2]`) are that value, anything else a string;
+//! `strip` takes `models+plugins`. A `body` template needs the file: the model line drops
+//! double quotes. With a file as well, the line's fields are added to it and win: `override`,
+//! `defaults` and `strip` add fields, `path` and `max_bytes` replace the file's.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -246,6 +249,19 @@ fn parse_section(at: &str, e: Map<String, Value>, response: bool) -> Result<Sect
     Ok(s)
 }
 
+/// A form request has no JSON to edit unless a template makes some.
+fn form_check(endpoint: &str, s: &Section) -> Result<(), String> {
+    if FORMS.contains(&endpoint)
+        && s.body.is_none()
+        && (!s.defaults.is_empty() || !s.overrides.is_empty() || !s.strip.is_empty())
+    {
+        return Err(format!(
+            "{endpoint}: requests here are forms, so strip, defaults and override need a body template"
+        ));
+    }
+    Ok(())
+}
+
 impl RequestMap {
     /// Read a map file.
     pub fn load(path: &str) -> Result<RequestMap, String> {
@@ -253,36 +269,94 @@ impl RequestMap {
         RequestMap::parse(&text).map_err(|e| format!("request-map {path}: {e}"))
     }
 
-    /// A model's map: its `request-map=` file, if any, with the model line's `request.` and
-    /// `response.` overrides added. `None` when it has neither.
+    /// A model's map: its `request-map=` file, if any, with the model line's `map.` keys added.
+    /// `None` when it has neither.
     pub fn for_spec(spec: &crate::spec::ModelSpec) -> Result<Option<RequestMap>, String> {
         let mut map = match spec.get("request-map") {
             Some(path) => Some(RequestMap::load(path)?),
             None => None,
         };
         for (key, value) in &spec.options {
-            let Some((side, field)) = key.split_once('.').filter(|(s, _)| *s == "request" || *s == "response") else {
-                continue;
-            };
-            map.get_or_insert_with(RequestMap::default)
-                .add_override(side == "response", field, value)
-                .map_err(|e| format!("{key}=: {e}"))?;
+            let Some(rest) = key.strip_prefix("map.") else { continue };
+            map.get_or_insert_with(RequestMap::default).add_line(rest, value).map_err(|e| format!("{key}=: {e}"))?;
         }
         Ok(map)
     }
 
-    /// Add an override from the model line to every endpoint it applies to.
-    fn add_override(&mut self, response: bool, field: &str, value: &str) -> Result<(), String> {
-        let path = dotted(field).ok_or_else(|| format!("'{field}' is not a field name or a dotted path"))?;
-        let value = serde_json::from_str::<Value>(value).unwrap_or_else(|_| Value::String(value.to_string()));
-        for (name, api) in ENDPOINTS {
+    /// Add one model-line key, a path into the file (`chat.response.override.usage.cost`), or
+    /// into every endpoint when it starts at the side (`response.override.usage.cost`).
+    fn add_line(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let mut parts = key.splitn(2, '.');
+        let first = parts.next().unwrap_or_default();
+        let (endpoint, rest) = match ENDPOINTS.iter().find(|(n, _)| *n == first) {
+            Some(e) => (Some(*e), parts.next().unwrap_or_default()),
+            None => (None, key),
+        };
+        let (side, rest) = rest.split_once('.').unwrap_or((rest, ""));
+        let response = match side {
+            "request" => false,
+            "response" => true,
+            _ => {
+                let known: Vec<_> = ENDPOINTS.iter().map(|(n, _)| *n).collect();
+                return Err(format!(
+                    "expected map.<endpoint>.request|response.<key> or map.request|response.<key>; endpoints: {}",
+                    known.join(", ")
+                ));
+            }
+        };
+        let (what, field) = rest.split_once('.').unwrap_or((rest, ""));
+        let json = || serde_json::from_str::<Value>(value).unwrap_or_else(|_| Value::String(value.to_string()));
+        let v = match what {
+            "override" | "defaults" => {
+                if field.is_empty() {
+                    return Err(format!("{what} needs a field: {what}.<field>"));
+                }
+                let mut o = Map::new();
+                o.insert(field.to_string(), json());
+                Value::Object(o)
+            }
+            _ if !field.is_empty() => return Err(format!("'{what}' takes no field after it")),
+            "strip" => Value::Array(value.split('+').map(|f| Value::String(f.trim().to_string())).collect()),
+            // The model line drops double quotes (they guard commas), so JSON with strings in it
+            // cannot be written there.
+            "body" => return Err("a body template goes in a request-map file, not on the model line".into()),
+            "path" if endpoint.is_none() => return Err("path needs an endpoint: map.<endpoint>.request.path".into()),
+            "path" => Value::String(value.to_string()),
+            "max_bytes" => json(),
+            other => return Err(format!("'{other}' is not known ({SECTION_KEYS})")),
+        };
+        let mut o = Map::new();
+        o.insert(what.to_string(), v);
+        let at = format!("map.{key}");
+        let add = parse_section(&at, o, response)?;
+        let targets: Vec<(&str, &str)> = match endpoint {
+            Some(e) => vec![e],
+            None => ENDPOINTS.to_vec(),
+        };
+        for (name, api) in targets {
             let entry = Arc::make_mut(self.entries.entry(api.to_string()).or_default());
-            let side = if response { &mut entry.response } else { &mut entry.request };
+            let slot = if response { &mut entry.response } else { &mut entry.request };
             // A form request has no JSON to set a field in unless a template makes some.
-            if !response && FORMS.contains(name) && side.as_ref().is_none_or(|s| s.body.is_none()) {
+            if endpoint.is_none()
+                && !response
+                && FORMS.contains(&name)
+                && slot.as_ref().is_none_or(|s| s.body.is_none())
+            {
                 continue;
             }
-            Arc::make_mut(side.get_or_insert_with(Default::default)).overrides.push((path.clone(), value.clone()));
+            let s = Arc::make_mut(slot.get_or_insert_with(Default::default));
+            match what {
+                "override" => s.overrides.extend(add.overrides.iter().cloned()),
+                // Defaults fill in order, so the line's go first to win over the file's.
+                "defaults" => drop(s.defaults.splice(0..0, add.defaults.iter().cloned())),
+                "strip" => s.strip.extend(add.strip.iter().cloned()),
+                "path" => s.path = add.path.clone(),
+                "body" => s.body = add.body.clone(),
+                _ => s.max_bytes = add.max_bytes,
+            }
+            if !response {
+                form_check(name, s)?;
+            }
         }
         self.entries.retain(|_, e| e.request.is_some() || e.response.is_some());
         Ok(())
@@ -318,14 +392,7 @@ impl RequestMap {
             };
             if let Some(r) = request {
                 let s = parse_section(&endpoint, r, false)?;
-                if FORMS.contains(&endpoint.as_str())
-                    && s.body.is_none()
-                    && (!s.defaults.is_empty() || !s.overrides.is_empty() || !s.strip.is_empty())
-                {
-                    return Err(format!(
-                        "{endpoint}: requests here are forms, so strip, defaults and override need a body template"
-                    ));
-                }
+                form_check(&endpoint, &s)?;
                 entry.request = Some(Arc::new(s));
             }
             entries.insert(path.to_string(), Arc::new(entry));
@@ -1065,12 +1132,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_model_line_builds_or_adds_to_a_map() {
+    async fn map_keys_on_the_model_line_build_or_add_to_a_map() {
         assert!(spec_map("m=x,engine=external,url=http://h,slots=1").is_none());
-        let m = spec_map("m=x,response.usage.cost=0,response.provider=CCR-AI,request.reasoning.effort=low").unwrap();
+        let m = spec_map(
+            "m=x,map.response.override.usage.cost=0,map.response.override.provider=CCR-AI,\
+             map.chat.request.override.reasoning.effort=low",
+        )
+        .unwrap();
         let v = reply(&m, r#"{"usage":{"prompt_tokens":1}}"#).await;
         assert_eq!(v, serde_json::json!({"usage": {"prompt_tokens": 1, "cost": 0}, "provider": "CCR-AI"}));
         assert!(m.reshapes_replies("/v1/embeddings"), "every endpoint");
+        let body = Bytes::from_static(br#"{"reasoning":{"effort":"high"}}"#);
+        let r = m.apply("/v1/completions", "application/json", &body, "m", Map::new()).await;
+        assert!(r.is_none(), "the request override was for chat only");
         let (ct, body) = form(&[("model", None, b"stt")]);
         assert!(
             m.apply("/v1/audio/transcriptions", &ct, &body, "m", Map::new()).await.is_none(),
@@ -1083,12 +1157,45 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("m.json");
-        std::fs::write(&file, r#"{"chat": {"response": {"override": {"provider": "file", "x": 1}}}}"#).unwrap();
-        let m = spec_map(&format!("m=x,request-map={},response.provider=line", file.display())).unwrap();
-        let v = reply(&m, "{}").await;
-        assert_eq!(v, serde_json::json!({"provider": "line", "x": 1}), "the model line wins over the file");
-        let e = RequestMap::for_spec(&crate::spec::parse("m=x,response.a..b=1").unwrap()).unwrap_err();
-        assert!(e.contains("response.a..b"), "{e}");
+        std::fs::write(
+            &file,
+            r#"{"chat": {"response": {"override": {"provider": "file", "x": 1}, "defaults": {"d": "file"}, "strip": ["s"]}}}"#,
+        )
+        .unwrap();
+        let m = spec_map(&format!(
+            "m=x,request-map={},map.chat.response.override.provider=line,map.chat.response.defaults.d=line,\
+             map.chat.response.strip=t+u",
+            file.display()
+        ))
+        .unwrap();
+        let v = reply(&m, r#"{"s":1,"t":1,"u":1,"k":1}"#).await;
+        assert_eq!(
+            v,
+            serde_json::json!({"provider": "line", "x": 1, "d": "line", "k": 1}),
+            "the line adds to the file and wins"
+        );
+        let m = spec_map("m=x,map.embeddings.request.path=/v1/embed,map.embeddings.request.max_bytes=9").unwrap();
+        let big = Bytes::from_static(br#"{"input":"0123456789"}"#);
+        assert_eq!(
+            m.apply("/v1/embeddings", "application/json", &big, "m", Map::new()).await.unwrap().unwrap_err().status,
+            413
+        );
+        for (line, says) in [
+            ("map.response.override.a..b=1", "dotted path"),
+            ("map.chat.override.a=1", "expected map."),
+            ("map.speech.request.strip=a", "expected map."),
+            ("map.chat.response.path=/x", "requests only"),
+            ("map.request.path=/x", "needs an endpoint"),
+            ("map.chat.request.body={}", "request-map file"),
+            ("map.chat.request.override=1", "needs a field"),
+            ("map.chat.request.strip.x=a", "no field"),
+            ("map.chat.request.bdy=1", "not known"),
+            ("map.chat.request.max_bytes=big", "max_bytes"),
+            ("map.transcriptions.request.override.a=1", "body template"),
+        ] {
+            let e = RequestMap::for_spec(&crate::spec::parse(&format!("m=x,{line}")).unwrap()).unwrap_err();
+            assert!(e.contains(says) && e.contains(line.split('=').next().unwrap()), "{line}: {e}");
+        }
     }
 
     #[test]

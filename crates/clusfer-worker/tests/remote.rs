@@ -259,7 +259,7 @@ async fn model_line_overrides_put_cost_and_provider_on_replies_and_streams() {
     // SAFETY: a name used by this test only, set before anything reads it.
     unsafe { std::env::set_var("REMOTE_T6_KEY", "sk-remote") };
     let (instances, _) = start(&format!(
-        "q=qwen/q,engine=remote,url={url}/api/v1,key-env=REMOTE_T6_KEY,response.usage.cost=0,response.provider=CCR-AI"
+        "q=qwen/q,engine=remote,url={url}/api/v1,key-env=REMOTE_T6_KEY,map.response.override.usage.cost=0,map.response.override.provider=CCR-AI"
     ));
     let inst = &instances[0];
     let v = answer(inst, "q").await.unwrap();

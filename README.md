@@ -225,7 +225,7 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `tier` | `overflow`: take jobs only when the model's other instances cannot keep up | |
 | `overflow-after` | `tier=overflow`: how long the oldest job may wait before this instance takes jobs | `10s` |
 | `request-map` | A JSON file saying how to reshape requests and replies for a server whose API differs from OpenAI's (see [Request maps](#request-maps)) | |
-| `request.<field>`, `response.<field>` | Set a field on every request or successful reply: `response.usage.cost=0,response.provider=CCR-AI` (see [Request maps](#request-maps)) | |
+| `map.<path>` | A request map setting without a file: `map.response.override.usage.cost=0`, `map.chat.request.strip=models+plugins` (see [Request maps](#request-maps)) | |
 
 Engines and how the worker gets them:
 
@@ -411,21 +411,34 @@ with the usage, while `"provider"` goes on every event. When a `response` sectio
 anything under `usage`, the worker asks the engine for that last event
 (`stream_options.include_usage`), so streams always end with one.
 
-For a few fields, the model line saves writing a file: `request.<field>=value` and
-`response.<field>=value` are overrides, dotted as above. A value that is JSON (`0`, `true`,
-`[1,2]`) is that value; anything else is a string. They apply to every endpoint (on the request
-side, to those whose requests are JSON, or whose entry has a `body`), on top of the file's
-own overrides if there is a file, so the model line wins. To make a self-hosted model's replies
+The model line can say the same without a file. A `map.` key is a path into the file, and its
+value is what goes there:
+
+| Model line | In the file |
+|---|---|
+| `map.chat.response.override.usage.cost=0` | `{"chat": {"response": {"override": {"usage.cost": 0}}}}` |
+| `map.chat.response.defaults.provider=CCR-AI` | `{"chat": {"response": {"defaults": {"provider": "CCR-AI"}}}}` |
+| `map.chat.request.strip=models+plugins` | `{"chat": {"request": {"strip": ["models", "plugins"]}}}` |
+| `map.embeddings.request.path=/v1/embed` | `{"embeddings": {"request": {"path": "/v1/embed"}}}` |
+| `map.chat.request.max_bytes=1000000` | `{"chat": {"request": {"max_bytes": 1000000}}}` |
+
+Without the endpoint, `map.response.override.usage.cost=0` applies to every endpoint (on the
+request side, to those whose requests are JSON, or whose entry has a `body`). Values for
+`override`, `defaults` and `max_bytes` that are JSON (`0`, `true`, `[1,2]`) are that value;
+anything else is a string. A `body` template needs the file, since the model line drops double
+quotes. With a file as well, the line adds to it and wins: `override`, `defaults` and `strip`
+add fields, `path` and `max_bytes` replace the file's. To make a self-hosted model's replies
 look like OpenRouter's:
 
 ```bash
-clusfer worker --model 'qwen/qwen4-35b-a3b=Qwen/Qwen4-35B-A3B-FP8,engine=vllm,response.usage.cost=0,response.provider=CCR-AI'
+clusfer worker --model 'qwen/qwen4-35b-a3b=Qwen/Qwen4-35B-A3B-FP8,engine=vllm,map.response.override.usage.cost=0,map.response.override.provider=CCR-AI'
 ```
 
-The same as a file:
+The same for chat and completions only, as a file:
 
 ```json
-{"chat": {"response": {"override": {"usage.cost": 0, "provider": "CCR-AI"}}}}
+{"chat": {"response": {"override": {"usage.cost": 0, "provider": "CCR-AI"}}},
+ "completions": {"response": {"override": {"usage.cost": 0, "provider": "CCR-AI"}}}}
 ```
 
 Without a map, a remote gets every field the caller sends, including the provider's own
