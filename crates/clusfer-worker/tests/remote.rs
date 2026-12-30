@@ -301,6 +301,7 @@ async fn a_remote_that_redirects_is_not_followed() {
 
 #[test]
 fn a_bad_request_map_fails_at_start() {
+    clusfer_worker::install_crypto();
     let hw = Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 4, mem_mib: 8192 };
     let dir = tempfile::tempdir().unwrap();
     let map = dir.path().join("map.json");
@@ -328,6 +329,7 @@ fn a_bad_request_map_fails_at_start() {
 
 #[test]
 fn bad_remote_specs_fail_at_start() {
+    clusfer_worker::install_crypto();
     let hw = Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 4, mem_mib: 8192 };
     let plan = |s: &str| engine::plan(&[parse(s).unwrap()], &hw);
     assert!(plan("m,engine=remote").unwrap_err().contains("needs url="));
