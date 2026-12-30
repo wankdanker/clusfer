@@ -39,6 +39,10 @@ pub const KEYS: &[&str] = &[
     "allow-env",
     "tier",
     "overflow-after",
+    "tokens",
+    "reserve",
+    "handoff-after",
+    "kv",
     "request-map",
 ];
 

@@ -57,6 +57,22 @@ impl Overflow {
         })
     }
 
+    /// Whether a model has a healthy overflow instance, from the registry: where a budgeted
+    /// instance can hand jobs it cannot fit.
+    pub fn instances_from(catalog: Arc<lictor_core::Catalog>, namespace: String) -> Primaries {
+        use clusfer_proto::registry::{self, meta};
+        Arc::new(move |model: &str| {
+            catalog
+                .discover(&lictor_types::DiscoveryQuery::service(registry::SERVICE).namespace(&namespace))
+                .iter()
+                .any(|i| {
+                    registry::model_of(i) == Some(model)
+                        && registry::is_healthy(i.status)
+                        && i.metadata.get(meta::TIER).map(String::as_str) == Some(TIER)
+                })
+        })
+    }
+
     /// The decision, from what the registry and the queue say.
     fn decide(&self, model: &str, has_primary: bool, info: Option<queue::QueueInfo>) -> (bool, String) {
         let mut state = self.state.lock().expect("overflow state");

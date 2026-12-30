@@ -157,6 +157,9 @@ pub async fn run(v: &Values) -> Result<(), String> {
                 let primaries = Overflow::primaries_from(announcer.catalog().clone(), registry.namespace.clone());
                 inst.gate = Some(Arc::new(Overflow::new(after, primaries)));
             }
+            if inst.budget.is_some() {
+                inst.handoff_to = Some(Overflow::instances_from(announcer.catalog().clone(), registry.namespace.clone()));
+            }
             tasks.push(tokio::spawn(pull::run(client.clone(), inst, opts.clone(), shutdown.clone())));
         }
         let managed_task = policy.map(|policy| {

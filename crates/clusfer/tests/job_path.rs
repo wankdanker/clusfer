@@ -217,6 +217,8 @@ async fn worker(
         executor: Arc::new(HttpEngine::new(&stub.url)),
         healthy: health::always(),
         gate: None,
+        budget: None,
+        handoff_to: None,
     };
     let announcer = register(nats_url, model, name, slots, None).await;
     tokio::spawn(pull::run(client, inst, opts(ack_wait), stop.clone()));
@@ -417,6 +419,8 @@ async fn the_overflow_tier_waits_until_the_queue_ages_or_no_primary_is_left() {
         executor: Arc::new(HttpEngine::new(&paid.url)),
         healthy: health::always(),
         gate: Some(Arc::new(Overflow::new(after, primaries.clone()))),
+        budget: None,
+        handoff_to: None,
     };
     let stop = CancellationToken::new();
     tokio::spawn(pull::run(
@@ -455,6 +459,110 @@ async fn the_overflow_tier_waits_until_the_queue_ages_or_no_primary_is_left() {
     let (status, headers, _) = chat(&gw, "ovf", Some(KEY)).await;
     assert_eq!((status, &headers["x-clusfer-worker"]), (200, &"api/ovf/0".parse().unwrap()));
     assert!(t.elapsed() < after, "took {:?}", t.elapsed());
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_that_do_not_fit_the_token_budget_go_to_the_overflow_tier() {
+    use clusfer_worker::budget::{Budget, estimate};
+    use clusfer_worker::overflow::Overflow;
+    setup();
+    let Some(server) = nats() else { return };
+    let url = server.url();
+    let ns = RegistrySettings::default().namespace;
+    // Owned hardware with a 100-token budget (estimated from body sizes), no reserve.
+    let after = Duration::from_millis(1500);
+    let budget = Arc::new(Budget::new(100, 0, after, None));
+    let own = stub(Mode::Ok, "own").await;
+    let own_reg = register(&url, "kvm", "ccr/kvm/0", 4, None).await;
+    let stop = CancellationToken::new();
+    tokio::spawn(pull::run(
+        async_nats::connect(&url).await.unwrap(),
+        Instance {
+            models: vec!["kvm".into()],
+            worker: "ccr/kvm/0".into(),
+            slots: 4,
+            executor: Arc::new(HttpEngine::new(&own.url)),
+            healthy: health::always(),
+            gate: None,
+            budget: Some(budget.clone()),
+            handoff_to: Some(Overflow::instances_from(own_reg.catalog().clone(), ns.clone())),
+        },
+        opts(Duration::from_secs(30)),
+        stop.clone(),
+    ));
+    // A paid API in the overflow tier, whose own gate stays shut: the hardware is healthy.
+    let paid = stub(Mode::Ok, "paid").await;
+    let paid_reg = register_tier(&url, "kvm", "api/kvm/0", 16, None, Some("overflow")).await;
+    let primaries = Overflow::primaries_from(paid_reg.catalog().clone(), ns.clone());
+    tokio::spawn(pull::run(
+        async_nats::connect(&url).await.unwrap(),
+        Instance {
+            models: vec!["kvm".into()],
+            worker: "api/kvm/0".into(),
+            slots: 16,
+            executor: Arc::new(HttpEngine::new(&paid.url)),
+            healthy: health::always(),
+            gate: Some(Arc::new(Overflow::new(Duration::from_secs(600), primaries))),
+            budget: None,
+            handoff_to: None,
+        },
+        opts(Duration::from_secs(30)),
+        stop.clone(),
+    ));
+    wait_for_consumer(&url, "kvm").await;
+    let gw = gateway(&url, |_| {}).await;
+    wait_for_model(&gw, "kvm").await;
+    let overflow_seen = Overflow::instances_from(own_reg.catalog().clone(), ns);
+    for _ in 0..200 {
+        if overflow_seen("kvm") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ask = |content: String| {
+        let gw = gw.url.clone();
+        async move {
+            let resp = reqwest::Client::new()
+                .post(format!("{gw}/v1/chat/completions"))
+                .bearer_auth(KEY)
+                .json(&json!({"model": "kvm", "messages": [{"role": "user", "content": content}]}))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let worker = resp.headers()["x-clusfer-worker"].to_str().unwrap().to_string();
+            (status, worker)
+        }
+    };
+
+    // Fits: the hardware runs it.
+    assert_eq!(ask("hi".into()).await, (200, "ccr/kvm/0".into()));
+    // More than the whole budget: handed off at once, though the paid API's own gate is shut.
+    let t = Instant::now();
+    assert!(estimate("x".repeat(400).as_bytes()) > 100);
+    assert_eq!(ask("x".repeat(400)).await, (200, "api/kvm/0".into()));
+    assert!(t.elapsed() < after, "handed off in {:?}", t.elapsed());
+    // Fits, but the running jobs leave no room: it waits, then goes to the paid API. (Affinity
+    // pins this conversation to the hardware, which served it first: pinned jobs move too.)
+    let busy = budget.take(95).await;
+    let t = Instant::now();
+    assert_eq!(ask("hi".into()).await, (200, "api/kvm/0".into()));
+    assert!(t.elapsed() >= after - Duration::from_millis(200), "handed off after {:?}", t.elapsed());
+    // Room again before handoff-after: the hardware runs it.
+    let (b, freed) = (
+        budget.clone(),
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(busy);
+        }),
+    );
+    // (A new conversation: the last one is now pinned to the paid API, which served it.)
+    let t = Instant::now();
+    assert_eq!(ask("hey".into()).await, (200, "ccr/kvm/0".into()));
+    assert!(t.elapsed() < after, "{:?}", t.elapsed());
+    freed.await.unwrap();
+    assert_eq!(b.available(), 100, "tokens come back when jobs finish");
     stop.cancel();
 }
 

@@ -445,7 +445,8 @@ pub fn start(
             }
         };
         let context_length = match p.kind {
-            // llama.cpp's per-slot context is what the worker sets.
+            // llama.cpp's per-slot context is what the worker sets; a shared one is all of it.
+            Kind::LlamaCpp if s.get("kv") == Some("shared") => Some(llamacpp::context(s, p.slots)?),
             Kind::LlamaCpp => Some(s.count("max-len")?.unwrap_or(llamacpp::DEFAULT_MAX_LEN) as u64),
             _ => s.count("max-len")?.map(|n| n as u64),
         };
@@ -540,6 +541,7 @@ pub fn start(
         started.infos.push(infos);
         let shown = if remote_setup.is_some() { remote::origin(&base) } else { base.clone() };
         tracing::info!(instance = %p.label(), engine = %p.kind, models = ?models, gpus = ?p.gpus, mem = ?p.mem, slots = p.slots, url = %shown, tier = ?overflow.map(|_| crate::overflow::TIER), "instance planned");
+        let base_for_budget = base.clone();
         let mut engine = HttpEngine::new(base).with_adapters(adapters);
         if p.kind == Kind::WhisperCpp {
             engine = engine.with_translate_at(whispercpp::PATH);
@@ -555,7 +557,29 @@ pub fn start(
             }
             None => Arc::new(engine),
         };
-        started.instances.push(Instance { models, worker, slots: p.slots, executor, healthy, gate: None });
+        let budget = match p.kind {
+            Kind::LlamaCpp => crate::budget::from_spec(s, Some(llamacpp::context(s, p.slots)?), Some(base_for_budget))?,
+            Kind::External => crate::budget::from_spec(s, None, Some(base_for_budget))?,
+            _ => match crate::budget::from_spec(s, None, None)? {
+                Some(_) => {
+                    return Err(format!("model '{}': a token budget is for engine=llamacpp or external", s.name));
+                }
+                None => None,
+            },
+        };
+        if let Some(b) = &budget {
+            tracing::info!(instance = %p.label(), tokens = b.total(), handoff_after = ?b.handoff_after(), "token budget");
+        }
+        started.instances.push(Instance {
+            models,
+            worker,
+            slots: p.slots,
+            executor,
+            healthy,
+            gate: None,
+            budget: budget.map(Arc::new),
+            handoff_to: None,
+        });
         started.overflow.push(overflow);
     }
     Ok(started)

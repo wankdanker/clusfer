@@ -224,6 +224,10 @@ commas go in double quotes, except GPU lists: `gpus=0,1`.
 | `allow-env` | `remote`: more variables `url` and `header` may use as `${NAME}`, joined by `+` | `CLUSFER_VAR_*` only |
 | `tier` | `overflow`: take jobs only when the model's other instances cannot keep up | |
 | `overflow-after` | `tier=overflow`: how long the oldest job may wait before this instance takes jobs | `10s` |
+| `kv` | llama.cpp: `shared` makes one KV cache for all the slots (`--kv-unified`, context `tokens=`, else `max-len × slots`), with a token budget of all of it (see [Token budgets](#token-budgets)) | `split` |
+| `tokens` | A token budget: jobs start only when their prompt and answer fit in what running jobs leave (llama.cpp or external) | none |
+| `reserve` | Tokens set aside for the answer when a request has no `max_tokens` | `8192` |
+| `handoff-after` | With a budget: how long after it was queued a job that does not fit goes to the overflow tier | `15s` |
 | `request-map` | A JSON file saying how to reshape requests and replies for a server whose API differs from OpenAI's (see [Request maps](#request-maps)) | |
 | `map.<path>` | A request map setting without a file: `map.response.override.usage.cost=0`, `map.chat.request.strip=models+plugins` (see [Request maps](#request-maps)) | |
 
@@ -363,6 +367,38 @@ things to know:
 - Two things to weigh first. Prompts sent to a remote leave your network. And a name stands for
   one quality level, so overflow to a different model only under a name your clients accept that
   for.
+
+#### Token budgets
+
+llama.cpp splits its context among its slots: with `slots=4,max-len=65536`, each request gets
+64k tokens, and a 180k-token prompt is refused even with three slots idle. With `kv=shared`,
+the slots share one cache (llama.cpp's `--kv-unified`), so one request can use all of it. But
+nothing in llama.cpp stops two big requests from running together, and when the cache fills up
+mid-answer, llama.cpp fails every request in the batch.
+
+So with `kv=shared` (or `tokens=` for an external llama.cpp-compatible server) the worker keeps
+a token budget. A job starts only when its prompt, counted with the engine's own template and
+tokenizer, plus room for its answer (its `max_tokens`, else `reserve`), fits in what the
+running jobs leave. Tokens come back when a job finishes. A job that does not fit:
+- waits for room, holding its slot; waiting jobs start in the order they came;
+- if it is still waiting `handoff-after` after it was queued, or could never fit, goes to the
+  model's overflow instances, which take it at once (their `overflow-after` has passed already);
+- with no healthy overflow instance, keeps waiting until its deadline (one that could never fit
+  is answered 400).
+
+```bash
+# CCR: four slots sharing 256k tokens
+clusfer worker --model 'qwen/qwen4-35b-a3b=unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M,slots=4,kv=shared,tokens=262144'
+# OpenRouter behind it, for what does not fit
+clusfer worker --model 'qwen/qwen4-35b-a3b,engine=remote,url=https://openrouter.ai/api/v1,key-file=/etc/clusfer/openrouter.key,tier=overflow,overflow-after=15s'
+```
+
+A handed-off job keeps its id, reply subject and deadline, so the caller just waits for the
+answer, from whichever worker gives it. Session affinity is a preference here: a pinned job is
+handed off too. Counting a prompt costs a call to the engine (a few hundred milliseconds for a
+long one); if that fails the worker estimates three bytes a token. Images in a prompt are not
+counted, so leave some headroom. A worker with a budget publishes on `jobs.<model>.handoff`,
+which the production `nats.conf` allows.
 
 Before starting anything the worker checks that each instance's weights fit what it is given:
 the size of the chosen quant's `.gguf` files or the `.safetensors` files, from the Hugging Face
@@ -685,7 +721,8 @@ start is tried again after 1 minute, doubling up to an hour.
 - Only sources matching a glob in `--managed-sources` (`*` matches anything, `/` included;
   `?` one character). LoRA adapters must match too.
 - Only these spec keys: `engine`, `slots`, `gpus`, `tp`, `replicas`, `mem`, `max-len`,
-  `endpoints`, `threads`, `tier`, `overflow-after`, `alias` and `lora`. No `args`,
+  `endpoints`, `threads`, `tier`, `overflow-after`, `kv`, `tokens`, `reserve`, `handoff-after`,
+  `alias` and `lora`. No `args`,
   `url`, `header`, `auth` or key settings, so a deployment cannot pass flags to an engine or read
   the worker's environment.
 - It must fit next to what already runs: the worker plans it with its `--model` models and its

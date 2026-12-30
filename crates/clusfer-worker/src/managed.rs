@@ -33,8 +33,23 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_ENGINES: &[Kind] = &[Kind::LlamaCpp, Kind::Vllm, Kind::WhisperCpp];
 /// Keys a deployment's spec may use. Not among them: `args` (engine flags, such as vLLM's
 /// `--trust-remote-code`), `url` and `health`, and the remote engine's credentials and headers.
-pub const ALLOWED_KEYS: &[&str] =
-    &["engine", "slots", "gpus", "tp", "replicas", "mem", "max-len", "endpoints", "threads", "tier", "overflow-after"];
+pub const ALLOWED_KEYS: &[&str] = &[
+    "engine",
+    "slots",
+    "gpus",
+    "tp",
+    "replicas",
+    "mem",
+    "max-len",
+    "endpoints",
+    "threads",
+    "tier",
+    "overflow-after",
+    "tokens",
+    "reserve",
+    "handoff-after",
+    "kv",
+];
 /// How often the deployments are read again without a change notice.
 const RESYNC: Duration = Duration::from_secs(30);
 /// How often to look for the deployments buckets before the gateway has made them.
@@ -542,6 +557,9 @@ async fn unit(
         if let Some(after) = overflow {
             let primaries = Overflow::primaries_from(ctx.announcer.catalog().clone(), ctx.namespace.clone());
             inst.gate = Some(Arc::new(Overflow::new(after, primaries)));
+        }
+        if inst.budget.is_some() {
+            inst.handoff_to = Some(Overflow::instances_from(ctx.announcer.catalog().clone(), ctx.namespace.clone()));
         }
         pulls.push(tokio::spawn(pull::run(ctx.client.clone(), inst, ctx.opts.clone(), stop_pull.clone())));
     }

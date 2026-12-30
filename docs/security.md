@@ -25,7 +25,10 @@ Know who sees what before deciding what to lock down.
 them, and the answer it returns is taken as the model's answer. A worker could log prompts,
 return wrong answers, or register instances that attract traffic. NATS permissions (below)
 keep workers from enqueuing or cancelling jobs and from touching other streams, but within the
-queue a worker user can pull any model's jobs. So:
+queue a worker user can pull any model's jobs. One exception to enqueuing: a worker may publish
+on a model's handoff subject (`jobs.<model>.handoff`), to pass a job it cannot fit in its token
+budget to the model's overflow instances, so a rogue worker could queue work there, on a paid
+API. Drop `jobs.*.handoff` from the worker user if no worker has a token budget. So:
 
 - Run workers only on machines you control or rent with that trust (your VMs, your RunPod
   account), never on a volunteer's machine.
@@ -82,7 +85,7 @@ JetStream's API stream by stream (`JOBS`, the object store `OBJ_bodies`, the reg
 | User | Publishes | Subscribes |
 |---|---|---|
 | `gateway` | `jobs.>`, `cancel.>`, and the JetStream API for `JOBS` (including reading the oldest waiting job, for the queue-age 429), `OBJ_bodies` and the registry | `replies.>`, `_INBOX.>` |
-| `worker` | `replies.>`, acks on `JOBS`, consumers on `JOBS`, the object store and the registry | `notify.jobs.>`, `cancel.>`, `_INBOX.>` |
+| `worker` | `replies.>`, `jobs.*.handoff`, acks on `JOBS`, consumers on `JOBS`, the object store and the registry | `notify.jobs.>`, `cancel.>`, `_INBOX.>` |
 | `observer` | Queue sizes on `JOBS` and the registry, read-only; no job contents (so `clusfer status` shows `?` for the oldest job's age, and NATS logs a refused `$JS.API.STREAM.MSG.GET.JOBS` when it runs during a backlog) | `_INBOX.>` |
 
 A test in CI (`production_nats_permissions` in `crates/clusfer/tests/cli.rs`) runs this

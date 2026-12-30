@@ -151,6 +151,16 @@ fn model_args(source: &str) -> Vec<String> {
     vec![flag.into(), source.into()]
 }
 
+/// The whole context llama-server is started with: `tokens=` with `kv=shared`, else max-len
+/// for each slot.
+pub fn context(spec: &ModelSpec, slots: usize) -> Result<u64, String> {
+    let max_len = spec.count("max-len")?.unwrap_or(DEFAULT_MAX_LEN);
+    Ok(match (spec.get("kv"), spec.count("tokens")?) {
+        (Some("shared"), Some(t)) => t as u64,
+        _ => (max_len * slots) as u64,
+    })
+}
+
 /// The llama-server command for one instance.
 pub fn command(
     spec: &ModelSpec,
@@ -162,7 +172,7 @@ pub fn command(
     loras: &[std::path::PathBuf],
 ) -> Result<process::Spec, String> {
     let source = spec.source.as_deref().ok_or_else(|| format!("model '{}': no source", spec.name))?;
-    let max_len = spec.count("max-len")?.unwrap_or(DEFAULT_MAX_LEN);
+    let context = context(spec, plan.slots)?;
     let mut args = model_args(source);
     let gpu_layers = if hw.accel.is_gpu() { "999" } else { "0" };
     args.extend(
@@ -175,9 +185,9 @@ pub fn command(
             &spec.name,
             "--parallel",
             &plan.slots.to_string(),
-            // The context is shared by the slots: each gets max-len.
+            // Split among the slots (max-len each), or with kv=shared one pool for all of them.
             "--ctx-size",
-            &(max_len * plan.slots).to_string(),
+            &context.to_string(),
             "--n-gpu-layers",
             gpu_layers,
             // Prometheus metrics at /metrics, passed through by the worker's metrics listener.
@@ -185,6 +195,11 @@ pub fn command(
         ]
         .map(String::from),
     );
+    if spec.get("kv") == Some("shared") {
+        args.push("--kv-unified".into());
+    } else if spec.get("args").is_some_and(|a| a.split_whitespace().any(|w| w == "--kv-unified" || w == "-kvu")) {
+        tracing::warn!(model = %spec.name, "--kv-unified in args=: use kv=shared, so the worker keeps a token budget and running requests are not failed when the cache fills");
+    }
     // llama-server serves embeddings and reranking only when told to, and then nothing else.
     let endpoints = spec.endpoints()?.unwrap_or_default();
     if endpoints.contains("rerank") {
@@ -278,6 +293,25 @@ mod tests {
         }
         assert!(asset_for("macos", "x86_64", false).is_none());
         assert!(asset_for("linux", "x86_64", true).unwrap().file.contains("vulkan"));
+    }
+
+    #[test]
+    fn a_shared_cache_is_one_pool_for_every_slot() {
+        let hw = Hardware { accel: Accel::Cpu, gpus: vec![], cpus: 4, mem_mib: 8192 };
+        for (line, ctx) in [
+            ("q=Qwen/Q-GGUF:Q8_0,slots=4,kv=shared,tokens=262144", 262_144),
+            ("q=Qwen/Q-GGUF:Q8_0,slots=4,kv=shared,max-len=65536", 262_144),
+        ] {
+            let spec = parse(line).unwrap();
+            let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
+            assert_eq!(context(&spec, p.slots).unwrap(), ctx);
+            let c = command(&spec, p, &hw, Path::new("/bin/llama-server"), 9000, &settings(), &[]).unwrap().display();
+            assert!(c.contains(&format!("--parallel 4 --ctx-size {ctx} ")) && c.contains("--kv-unified"), "{c}");
+        }
+        let spec = parse("q=Qwen/Q-GGUF:Q8_0,slots=4,tokens=1000,max-len=100").unwrap();
+        let p = &plan(std::slice::from_ref(&spec), &hw).unwrap()[0];
+        let c = command(&spec, p, &hw, Path::new("/bin/llama-server"), 9000, &settings(), &[]).unwrap().display();
+        assert!(c.contains("--ctx-size 400 ") && !c.contains("--kv-unified"), "split: tokens= is only a budget: {c}");
     }
 
     #[test]

@@ -153,6 +153,21 @@ pub fn pin_subject(model: &str, pin: &str) -> String {
     format!("{}.{pin}", job_subject(model))
 }
 
+/// The subject of jobs for `model` handed to its overflow instances by an instance that could
+/// not fit them in its token budget in time. A pin is 16 hex digits, so it cannot be `handoff`.
+pub fn handoff_subject(model: &str) -> String {
+    format!("{}.handoff", job_subject(model))
+}
+
+/// The pull consumer the overflow instances of `model` share for its handoff queue.
+pub fn handoff_consumer_config(model: &str, ack_wait: Duration) -> consumer::pull::Config {
+    consumer::pull::Config {
+        durable_name: Some(format!("o-{}", model_token(model))),
+        filter_subject: handoff_subject(model),
+        ..consumer_config(model, ack_wait)
+    }
+}
+
 /// The pull consumer of one instance's own queue for `model`.
 pub fn pin_consumer_name(model: &str, pin: &str) -> String {
     format!("p-{}-{pin}", model_token(model))

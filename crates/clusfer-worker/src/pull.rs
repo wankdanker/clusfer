@@ -33,8 +33,19 @@ pub struct Instance {
     /// `true` while the engine passes its health check.
     pub healthy: watch::Receiver<bool>,
     /// When set, jobs are taken from a shared queue only while it is open
-    /// ([`crate::overflow`]). Pinned queues are not gated.
+    /// ([`crate::overflow`]). Pinned queues are not gated. An instance with a gate is in the
+    /// overflow tier, so it also takes, ungated, the jobs other instances hand off.
     pub gate: Option<Arc<dyn Gate>>,
+    /// A token budget ([`crate::budget`]): jobs start only when they fit in what is left.
+    pub budget: Option<Arc<crate::budget::Budget>>,
+    /// Whether a model has an overflow instance to hand jobs to, for a budgeted instance.
+    pub handoff_to: Option<crate::overflow::Primaries>,
+}
+
+/// What a budgeted instance needs to admit a job.
+pub struct Admission {
+    pub budget: Arc<crate::budget::Budget>,
+    pub handoff_to: Option<crate::overflow::Primaries>,
 }
 
 /// Settings shared by every instance on a worker.
@@ -170,7 +181,15 @@ pub async fn run(
         pinned.push(Queue::bind(&stream, proto::pin_consumer_config(model, &pin, opts.ack_wait)).await?);
         subjects.push(proto::notify_subject(&proto::job_subject(model)));
         subjects.push(proto::notify_subject(&proto::pin_subject(model, &pin)));
+        // Jobs handed off by budgeted instances, which have waited already: ungated, like
+        // pinned ones.
+        if instance.gate.is_some() {
+            pinned.push(Queue::bind(&stream, proto::handoff_consumer_config(model, opts.ack_wait)).await?);
+            subjects.push(proto::notify_subject(&proto::handoff_subject(model)));
+        }
     }
+    let admission =
+        instance.budget.clone().map(|budget| Arc::new(Admission { budget, handoff_to: instance.handoff_to.clone() }));
     // The consumer's own ack wait wins if another worker created it first.
     let ack_wait = match shared.first_mut() {
         Some(q) => q.consumer.info().await.map(|i| i.config.ack_wait).unwrap_or(opts.ack_wait),
@@ -294,8 +313,10 @@ pub async fn run(
             let executor = instance.executor.clone();
             let worker = instance.worker.clone();
             let paused_until = paused_until.clone();
+            let admission = admission.clone();
             tokio::spawn(async move {
-                let outcome = handle(&link, msg, executor.as_ref(), &worker, progress_every).await;
+                let outcome =
+                    handle(&link, msg, executor.as_ref(), &worker, progress_every, admission.as_deref()).await;
                 if matches!(outcome, Outcome::Retried | Outcome::Failed) {
                     let until = proto::now_ms() + FAILURE_PAUSE.as_millis() as u64;
                     paused_until.fetch_max(until, Ordering::Relaxed);
@@ -328,6 +349,8 @@ pub enum Outcome {
     Dropped,
     /// The gateway's client went away; stopped and acknowledged without a reply.
     Cancelled,
+    /// Did not fit the token budget in time; handed to the model's overflow instances.
+    HandedOff,
 }
 
 /// Aborts a task when dropped.
@@ -359,6 +382,7 @@ pub async fn handle(
     executor: &dyn Executor,
     worker: &str,
     progress_every: Duration,
+    admission: Option<&Admission>,
 ) -> Outcome {
     let model = msg
         .headers
@@ -368,7 +392,7 @@ pub async fn handle(
         .unwrap_or_default();
     let started = std::time::Instant::now();
     crate::metrics::global().started(worker);
-    let outcome = run_job(link, msg, executor, worker, progress_every).await;
+    let outcome = run_job(link, msg, executor, worker, progress_every, admission).await;
     crate::metrics::global().finished(worker, &model, outcome, started.elapsed());
     outcome
 }
@@ -379,6 +403,7 @@ async fn run_job(
     executor: &dyn Executor,
     worker: &str,
     progress_every: Duration,
+    admission: Option<&Admission>,
 ) -> Outcome {
     let delivered = msg.info().map(|i| i.delivered).unwrap_or(1);
     let mut job = match Job::decode(msg.headers.as_ref(), msg.payload.clone()) {
@@ -428,6 +453,14 @@ async fn run_job(
             }
         })
     });
+    // Tokens held while it runs, given back when this function returns.
+    let _held = match admission {
+        Some(a) => match admit(link, &msg, &job, a, worker, &mut cancel).await {
+            Ok(held) => Some(held),
+            Err(outcome) => return outcome,
+        },
+        None => None,
+    };
     let result = tokio::select! {
         r = executor.run(&job) => r,
         _ = cancelled(&mut cancel, worker) => return cancel_job(&msg, &job).await,
@@ -582,4 +615,96 @@ async fn finish(link: &Link, msg: &jetstream::Message, job: &Job, mut reply: Rep
         tracing::warn!(job = %job.id, error = %e, "ack failed; the job may run again");
     }
     Outcome::Replied(status)
+}
+
+/// How often a job still waiting for room looks again for an overflow instance to go to.
+const HANDOFF_RECHECK: Duration = Duration::from_secs(5);
+
+/// Wait until `job` fits in the instance's token budget. A job that still waits
+/// `handoff-after` after it was queued, or that could never fit, goes to an overflow instance
+/// if the model has one; a pinned job too, since a session's affinity is only a preference.
+/// `Err` is what became of a job not run here.
+async fn admit(
+    link: &Link,
+    msg: &jetstream::Message,
+    job: &Job,
+    a: &Admission,
+    worker: &str,
+    cancel: &mut Option<async_nats::Subscriber>,
+) -> Result<crate::budget::Held, Outcome> {
+    let b = &a.budget;
+    let cost = b.cost(job).await;
+    // A job handed off already stays.
+    let movable = !job.model.is_empty() && msg.subject.as_str() != proto::handoff_subject(&job.model);
+    let overflow = || movable && a.handoff_to.as_ref().is_some_and(|f| f(&job.model));
+    if cost > b.total() {
+        if overflow() && handoff_ready(link, &job.model).await {
+            return Err(hand_off(link, msg, job, cost, "more than its whole token budget").await);
+        }
+        let message = format!(
+            "the request needs about {cost} tokens (prompt and answer); this model takes {} at most",
+            b.total()
+        );
+        return Err(finish(link, msg, job, Reply::error(400, worker, "invalid_request_error", &message)).await);
+    }
+    let queued =
+        msg.info().map(|i| (i.published.unix_timestamp_nanos() / 1_000_000) as u64).unwrap_or_else(|_| proto::now_ms());
+    let mut check_at = queued + b.handoff_after().as_millis() as u64;
+    let take = b.take(cost);
+    tokio::pin!(take);
+    loop {
+        let wake = if movable { check_at.min(job.deadline_ms) } else { job.deadline_ms };
+        let sleep = tokio::time::sleep(Duration::from_millis(wake.saturating_sub(proto::now_ms())));
+        tokio::select! {
+            biased;
+            held = &mut take => return Ok(held),
+            _ = cancelled(cancel, worker) => return Err(cancel_job(msg, job).await),
+            _ = sleep => {
+                if proto::now_ms() >= job.deadline_ms {
+                    let reply = Reply::error(504, worker, "timeout", "deadline passed waiting for room in the token budget");
+                    return Err(finish(link, msg, job, reply).await);
+                }
+                if overflow() && handoff_ready(link, &job.model).await {
+                    return Err(hand_off(link, msg, job, cost, "no room in the token budget in time").await);
+                }
+                check_at = proto::now_ms() + HANDOFF_RECHECK.as_millis() as u64;
+            }
+        }
+    }
+}
+
+/// Whether the model's handoff queue has its consumer: overflow instances older than 0.10 do
+/// not read it, and a job handed to them would wait there until its deadline.
+async fn handoff_ready(link: &Link, model: &str) -> bool {
+    let js = jetstream::new(link.client.clone());
+    let name = proto::handoff_consumer_config(model, limits::ACK_WAIT).durable_name.unwrap_or_default();
+    match js.get_stream(proto::STREAM).await {
+        Ok(stream) => stream.consumer_info(&name).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Queue `msg`'s job for the model's overflow instances, then acknowledge it here. The copy
+/// keeps the job's id, reply subject and deadline, so the gateway waiting on it is none the
+/// wiser; it has its own message id, or the stream would drop it as a duplicate.
+async fn hand_off(link: &Link, msg: &jetstream::Message, job: &Job, cost: u64, why: &str) -> Outcome {
+    let mut h = msg.headers.clone().unwrap_or_default();
+    h.insert(proto::header::NATS_MSG_ID, format!("{}-handoff", job.id).as_str());
+    let js = jetstream::new(link.client.clone());
+    let sent = match js.publish_with_headers(proto::handoff_subject(&job.model), h, msg.payload.clone()).await {
+        Ok(ack) => ack.await.map(|_| ()).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match sent {
+        Ok(()) => {
+            tracing::info!(job = %job.id, model = %job.model, tokens = cost, why, "handed to an overflow instance");
+            let _ = msg.ack().await;
+            Outcome::HandedOff
+        }
+        Err(e) => {
+            tracing::warn!(job = %job.id, error = %e, "could not hand the job off; it goes back to the queue");
+            let _ = msg.ack_with(AckKind::Nak(Some(limits::RETRY_DELAY))).await;
+            Outcome::Retried
+        }
+    }
 }

@@ -48,6 +48,7 @@ pub fn result(outcome: Outcome) -> &'static str {
         Outcome::Retried => "retried",
         Outcome::Dropped => "dropped",
         Outcome::Cancelled => "cancelled",
+        Outcome::HandedOff => "handed_off",
     }
 }
 
@@ -104,7 +105,7 @@ impl Metrics {
     pub fn render(&self) -> String {
         self.with(|s| {
             let mut out = String::new();
-            out.push_str("# HELP clusfer_worker_jobs_total Jobs run, by result (2xx, 4xx, 5xx, failed, retried, dropped, cancelled).\n");
+            out.push_str("# HELP clusfer_worker_jobs_total Jobs run, by result (2xx, 4xx, 5xx, failed, retried, dropped, cancelled, handed_off).\n");
             out.push_str("# TYPE clusfer_worker_jobs_total counter\n");
             for ((i, m, r), n) in &s.jobs {
                 let _ = writeln!(
