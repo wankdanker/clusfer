@@ -385,6 +385,8 @@ running jobs leave. Tokens come back when a job finishes. A job that does not fi
   model's overflow instances, which take it at once (their `overflow-after` has passed already);
 - with no healthy overflow instance, keeps waiting until its deadline (one that could never fit
   is answered 400).
+- when the worker is stopping (SIGTERM), goes to the overflow instances at once, else back to
+  the queue for another instance, so it does not hold up the drain.
 
 ```bash
 # CCR: four slots sharing 256k tokens

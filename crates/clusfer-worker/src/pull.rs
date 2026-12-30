@@ -46,6 +46,9 @@ pub struct Instance {
 pub struct Admission {
     pub budget: Arc<crate::budget::Budget>,
     pub handoff_to: Option<crate::overflow::Primaries>,
+    /// The worker is stopping: a job still waiting for room leaves at once rather than hold
+    /// up the drain.
+    pub stop: CancellationToken,
 }
 
 /// Settings shared by every instance on a worker.
@@ -188,8 +191,10 @@ pub async fn run(
             subjects.push(proto::notify_subject(&proto::handoff_subject(model)));
         }
     }
-    let admission =
-        instance.budget.clone().map(|budget| Arc::new(Admission { budget, handoff_to: instance.handoff_to.clone() }));
+    let admission = instance
+        .budget
+        .clone()
+        .map(|budget| Arc::new(Admission { budget, handoff_to: instance.handoff_to.clone(), stop: shutdown.clone() }));
     // The consumer's own ack wait wins if another worker created it first.
     let ack_wait = match shared.first_mut() {
         Some(q) => q.consumer.info().await.map(|i| i.config.ack_wait).unwrap_or(opts.ack_wait),
@@ -659,6 +664,16 @@ async fn admit(
             biased;
             held = &mut take => return Ok(held),
             _ = cancelled(cancel, worker) => return Err(cancel_job(msg, job).await),
+            // Stopping: waiting here would hold the drain until handoff-after or the deadline.
+            // Hand it to the overflow tier, else back to the queue for another instance.
+            _ = a.stop.cancelled() => {
+                if overflow() && handoff_ready(link, &job.model).await {
+                    return Err(hand_off(link, msg, job, cost, "this worker is stopping").await);
+                }
+                tracing::info!(job = %job.id, model = %job.model, "stopping: job waiting for room goes back to the queue");
+                let _ = msg.ack_with(AckKind::Nak(None)).await;
+                return Err(Outcome::Retried);
+            }
             _ = sleep => {
                 if proto::now_ms() >= job.deadline_ms {
                     let reply = Reply::error(504, worker, "timeout", "deadline passed waiting for room in the token budget");

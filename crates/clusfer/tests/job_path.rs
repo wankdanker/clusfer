@@ -476,7 +476,8 @@ async fn jobs_that_do_not_fit_the_token_budget_go_to_the_overflow_tier() {
     let own = stub(Mode::Ok, "own").await;
     let own_reg = register(&url, "kvm", "ccr/kvm/0", 4, None).await;
     let stop = CancellationToken::new();
-    tokio::spawn(pull::run(
+    let own_stop = stop.child_token();
+    let own_loop = tokio::spawn(pull::run(
         async_nats::connect(&url).await.unwrap(),
         Instance {
             models: vec!["kvm".into()],
@@ -489,7 +490,7 @@ async fn jobs_that_do_not_fit_the_token_budget_go_to_the_overflow_tier() {
             handoff_to: Some(Overflow::instances_from(own_reg.catalog().clone(), ns.clone())),
         },
         opts(Duration::from_secs(30)),
-        stop.clone(),
+        own_stop.clone(),
     ));
     // A paid API in the overflow tier, whose own gate stays shut: the hardware is healthy.
     let paid = stub(Mode::Ok, "paid").await;
@@ -563,6 +564,16 @@ async fn jobs_that_do_not_fit_the_token_budget_go_to_the_overflow_tier() {
     assert!(t.elapsed() < after, "{:?}", t.elapsed());
     freed.await.unwrap();
     assert_eq!(b.available(), 100, "tokens come back when jobs finish");
+    // The hardware's worker stops while a job waits for room: the job goes to the paid API at
+    // once, not after handoff-after, and the worker's drain does not wait for it.
+    let _busy = budget.take(100).await;
+    let t = Instant::now();
+    let waiting = tokio::spawn(ask("a new one".into()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    own_stop.cancel();
+    assert_eq!(waiting.await.unwrap(), (200, "api/kvm/0".into()));
+    assert!(t.elapsed() < after, "handed off in {:?}", t.elapsed());
+    tokio::time::timeout(after, own_loop).await.expect("drained at once").unwrap().unwrap();
     stop.cancel();
 }
 
