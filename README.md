@@ -809,6 +809,14 @@ address) when that is set:
 With `CLUSFER_METRICS_TOKEN`, scrapes need `Authorization: Bearer <token>` (Prometheus:
 `authorization: {credentials: ...}`).
 
+**Grafana:** import [`deploy/grafana/clusfer.json`](deploy/grafana/clusfer.json) (Dashboards → New →
+Import) and pick your Prometheus data source. It has an overview row (request rate, 5xx share, p95
+latency, queue, healthy instances, tokens, slot use, handoffs, engine restarts), then rows for
+requests per model, status and key; the queue and capacity; and the workers' jobs by result and
+instance, slot use and engine health. Filters for model, key and worker instance. Worker panels
+need the workers scraped too. `deploy/grafana/generate.py` writes the JSON; change that and rerun
+it rather than editing the JSON.
+
 ## How it works
 
 Each request is one JetStream message on `jobs.<model>`, in a work-queue stream `JOBS`; every
